@@ -35,6 +35,8 @@ use nativeclient::NativeChannelBuilder;
 use nativeclient::ThriftError;
 use nativeclient::ThriftErrorExt;
 use nativeclient::TransportError;
+use nativeclient::native_channel_builder::IsUnset;
+use nativeclient::native_channel_builder::State;
 use rgpu_service_clients::RgpuService;
 use rgpu_service_nativeclients::RgpuServiceExtNativeClient;
 use rgpu_service_nativeclients::build_RgpuService_ext_client_with_compact_protocol;
@@ -50,13 +52,13 @@ mod test;
 
 const DYNOLOG_SERVICE_PORT: u16 = 1777;
 const RGPU_SERVICE_PORT: u16 = 5829;
-const CONN_TIMEOUT_MS: u32 = 1000;
+const CONN_TIMEOUT: Duration = Duration::from_secs(1);
 // ServiceRouter gave dynolog no processing timeout, so it timed out after
 // about 60ms of network padding.
-const DYNOLOG_RECV_TIMEOUT_MS: u32 = 100;
+const DYNOLOG_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 // getGPUInfoCache may block on a synchronous NVML collection when the RGPU
 // per-group cache is stale, bounded server-side at 5s.
-const RGPU_RECV_TIMEOUT_MS: u32 = 6000;
+const RGPU_RECV_TIMEOUT: Duration = Duration::from_secs(6);
 
 const KB_PER_MB: u64 = 1024;
 const MB: u64 = 1024 * 1024;
@@ -1286,14 +1288,14 @@ impl LocalDaemons {
         let dynolog = match self.dynolog.take() {
             Some(client) if client.transport().good() => client,
             _ => build_DynoLogService_ext_client_with_compact_protocol(
-                self.channel(DYNOLOG_SERVICE_PORT, DYNOLOG_RECV_TIMEOUT_MS)?,
+                self.channel(DYNOLOG_SERVICE_PORT, DYNOLOG_RECV_TIMEOUT),
             )?,
         };
         self.dynolog = Some(dynolog.clone());
         let rgpu = match self.rgpu.take() {
             Some(client) if client.transport().good() => client,
             _ => build_RgpuService_ext_client_with_compact_protocol(
-                self.channel(RGPU_SERVICE_PORT, RGPU_RECV_TIMEOUT_MS)?,
+                self.channel(RGPU_SERVICE_PORT, RGPU_RECV_TIMEOUT),
             )?,
         };
         self.rgpu = Some(rgpu.clone());
@@ -1301,19 +1303,21 @@ impl LocalDaemons {
     }
 
     /// Both daemons require TLS, which is the builder's default.
-    fn channel(&self, port: u16, recv_timeout_ms: u32) -> Result<NativeChannelBuilder> {
+    fn channel(
+        &self,
+        port: u16,
+        recv_timeout: Duration,
+    ) -> NativeChannelBuilder<impl State<Protocol: IsUnset>> {
         let handle = self
             .runtime
             .as_ref()
             .expect("should only be taken in drop")
             .handle();
-        Ok(
-            NativeChannelBuilder::from_sock_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?
-                .with_channel_pool(false)
-                .with_conn_timeout(CONN_TIMEOUT_MS)
-                .with_recv_timeout(recv_timeout_ms)
-                .with_executor(Executor::Handle(handle.clone())),
-        )
+        NativeChannelBuilder::from_sock_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .channel_pool(false)
+            .conn_timeout(CONN_TIMEOUT)
+            .recv_timeout(recv_timeout)
+            .executor(Executor::Handle(handle.clone()))
     }
 }
 
