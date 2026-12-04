@@ -128,7 +128,7 @@ fn find_root_backref_test() {
 fn test_sample() {
     if is_btrfs(Path::new(&"/")) {
         let logger = get_logger();
-        let btrfs_reader = BtrfsReader::new(100, 0.0, logger);
+        let mut btrfs_reader = BtrfsReader::new(100, 0.0, logger);
         let btrfs_map = btrfs_reader.sample().expect("Sample returned error");
         assert!(!btrfs_map.is_empty());
     } else {

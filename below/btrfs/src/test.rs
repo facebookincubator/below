@@ -12,10 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::Cell;
+use std::time::Duration;
+use std::time::Instant;
+
+use nix::errno::Errno;
+
 use crate::DATA;
+use crate::Error;
+use crate::INODE_PATH_TTL;
+use crate::InodePathCache;
 use crate::METADATA;
+use crate::Result;
 use crate::SampleTree;
 use crate::UNUSED;
+use crate::btrfs_api;
 use crate::btrfs_api::LogicalInoItem;
 use crate::representative_order;
 use crate::sample_count;
@@ -129,4 +140,71 @@ fn sample_count_test() {
     assert_eq!(sample_count(100, 1 << 30, 32 * MIB), 100);
     // Rounds up so that no sample stands for more than the resolution.
     assert_eq!(sample_count(1, 33 * MIB, 32 * MIB), 2);
+}
+
+fn path(s: &str) -> Vec<String> {
+    s.split('/').map(str::to_owned).collect()
+}
+
+fn sys_error(errno: Errno) -> Error {
+    Error::SysError(btrfs_api::Error::SysError(errno))
+}
+
+#[test]
+fn inode_path_cache_test() {
+    let t0 = Instant::now();
+    let mut cache = InodePathCache::default();
+    let lookups = &Cell::new(0);
+    let lookup = |res: fn() -> Result<Vec<String>>| {
+        move || {
+            lookups.set(lookups.get() + 1);
+            res()
+        }
+    };
+    let found = lookup(|| Ok(path("vol/dir/file")));
+
+    assert_eq!(
+        cache.get(5, 257, t0, found).unwrap(),
+        Some(path("vol/dir/file"))
+    );
+    assert_eq!(
+        cache.get(5, 257, t0, found).unwrap(),
+        Some(path("vol/dir/file"))
+    );
+    assert_eq!(lookups.get(), 1, "the second get should hit the cache");
+
+    // Inode numbers are per subvolume.
+    cache.get(6, 257, t0, found).unwrap();
+    assert_eq!(lookups.get(), 2, "another subvolume should miss the cache");
+
+    // An inode without a path is cached as such.
+    let no_path = lookup(|| Err(sys_error(Errno::ENOENT)));
+    assert_eq!(cache.get(5, 258, t0, no_path).unwrap(), None);
+    assert_eq!(cache.get(5, 258, t0, no_path).unwrap(), None);
+    assert_eq!(lookups.get(), 3, "ENOENT should be cached");
+
+    // Other errors are not cached.
+    let failing = lookup(|| Err(sys_error(Errno::EIO)));
+    assert!(cache.get(5, 259, t0, failing).is_err());
+    assert!(cache.get(5, 259, t0, failing).is_err());
+    assert_eq!(lookups.get(), 5, "EIO should not be cached");
+
+    // Paths are kept for INODE_PATH_TTL after being looked up.
+    cache.expire(t0 + INODE_PATH_TTL - Duration::from_millis(1));
+    cache.get(5, 257, t0, found).unwrap();
+    assert_eq!(lookups.get(), 5, "the path should not have expired yet");
+    let t1 = t0 + INODE_PATH_TTL;
+    cache.expire(t1);
+    cache.get(5, 257, t1, found).unwrap();
+    assert_eq!(
+        lookups.get(),
+        6,
+        "the expired path should be looked up again"
+    );
+    cache.get(5, 258, t1, no_path).unwrap();
+    assert_eq!(
+        lookups.get(),
+        7,
+        "the expired ENOENT should be looked up again"
+    );
 }

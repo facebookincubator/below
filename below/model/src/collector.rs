@@ -81,7 +81,9 @@ pub struct Collector {
     proc_reader: procfs::ProcReader,
     prev_sample: Option<(Sample, Instant)>,
     collector_options: CollectorOptions,
-    btrfs_commit_root: bool,
+    /// Kept across samples for the paths it caches. `None` if btrfs stats are
+    /// disabled.
+    btrfs_reader: Option<btrfs::BtrfsReader>,
 }
 
 impl Collector {
@@ -115,12 +117,21 @@ impl Collector {
                 );
             }
         }
+        let btrfs_reader = collector_options.enable_btrfs_stats.then(|| {
+            btrfs::BtrfsReader::new(
+                collector_options.btrfs_samples,
+                collector_options.btrfs_min_pct,
+                logger.clone(),
+            )
+            .with_samples_auto_resolution(collector_options.btrfs_samples_auto_resolution)
+            .with_commit_root(btrfs_commit_root)
+        });
         Self {
             logger,
             proc_reader: procfs::ProcReader::new(),
             prev_sample: None,
             collector_options,
-            btrfs_commit_root,
+            btrfs_reader,
         }
     }
 
@@ -129,7 +140,7 @@ impl Collector {
             &self.logger,
             &mut self.proc_reader,
             &self.collector_options,
-            self.btrfs_commit_root,
+            self.btrfs_reader.as_mut(),
         )
     }
 
@@ -232,12 +243,8 @@ fn collect_sample(
     logger: &slog::Logger,
     reader: &mut procfs::ProcReader,
     options: &CollectorOptions,
-    btrfs_commit_root: bool,
+    btrfs_reader: Option<&mut btrfs::BtrfsReader>,
 ) -> Result<Sample> {
-    let btrfs_reader =
-        btrfs::BtrfsReader::new(options.btrfs_samples, options.btrfs_min_pct, logger.clone())
-            .with_samples_auto_resolution(options.btrfs_samples_auto_resolution)
-            .with_commit_root(btrfs_commit_root);
     let ethtool_reader = ethtool::EthtoolReader::new();
     let ksm_reader = procfs::KsmReader::new();
 
@@ -326,17 +333,13 @@ fn collect_sample(
                     }
                 }
             },
-            btrfs: if !options.enable_btrfs_stats {
-                Default::default()
-            } else {
-                match btrfs_reader.sample() {
-                    Ok(btrfs) => Some(btrfs),
-                    Err(e) => {
-                        error!(logger, "{:#}", e);
-                        Default::default()
-                    }
+            btrfs: btrfs_reader.and_then(|btrfs_reader| match btrfs_reader.sample() {
+                Ok(btrfs) => Some(btrfs),
+                Err(e) => {
+                    error!(logger, "{:#}", e);
+                    None
                 }
-            },
+            }),
         },
         gpus: {
             if let Some(gpu_stats_receiver) = &options.gpu_stats_receiver {

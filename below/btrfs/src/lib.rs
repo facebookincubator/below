@@ -20,6 +20,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
+use std::time::Instant;
 
 use rand_distr::Distribution;
 use rand_distr::Uniform;
@@ -235,6 +237,64 @@ fn sample_count(min_samples: u64, total: u64, resolution: u64) -> u64 {
     }
 }
 
+/// How long the path of an inode is reused once looked up. Inodes sampled
+/// again meanwhile (large files, extents shared by several files) are not
+/// looked up again, and a file renamed meanwhile shows under its old path.
+const INODE_PATH_TTL: Duration = Duration::from_secs(60);
+
+struct CachedPath {
+    looked_up: Instant,
+    /// The path joined by '/', or `None` if the inode has none.
+    path: Option<Box<str>>,
+}
+
+/// Paths of inodes by subvolume and inode number, kept for `INODE_PATH_TTL`.
+#[derive(Default)]
+struct InodePathCache {
+    entries: HashMap<(u64, u64), CachedPath>,
+}
+
+impl InodePathCache {
+    /// Drops the paths looked up `INODE_PATH_TTL` or longer before `now`.
+    fn expire(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.duration_since(entry.looked_up) < INODE_PATH_TTL);
+    }
+
+    /// The path of inode `inum` of subvolume `root`, or `None` if it has none,
+    /// from the cache or else from `lookup`. What `lookup` returns is cached as
+    /// of `now`, unless it fails with an error other than ENOENT.
+    fn get(
+        &mut self,
+        root: u64,
+        inum: u64,
+        now: Instant,
+        lookup: impl FnOnce() -> Result<Vec<String>>,
+    ) -> Result<Option<Vec<String>>> {
+        if let Some(entry) = self.entries.get(&(root, inum)) {
+            return Ok(entry.path.as_deref().map(|path| {
+                path.split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }));
+        }
+        let path = match lookup() {
+            Ok(path) => Some(path),
+            Err(Error::SysError(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT))) => None,
+            Err(e) => return Err(e),
+        };
+        self.entries.insert(
+            (root, inum),
+            CachedPath {
+                looked_up: now,
+                path: path.as_ref().map(|path| path.join("/").into_boxed_str()),
+            },
+        );
+        Ok(path)
+    }
+}
+
 // This structure contains for each btrfs instance a hashmap of the subvolume ids and
 // their respective paths.
 struct Roots {
@@ -340,6 +400,7 @@ pub struct BtrfsReader {
     logger: slog::Logger,
     commit_root: bool,
     samples_auto_resolution: u64,
+    inode_paths: InodePathCache,
 }
 
 impl BtrfsReader {
@@ -360,6 +421,7 @@ impl BtrfsReader {
             logger,
             commit_root: false,
             samples_auto_resolution: DEFAULT_SAMPLES_AUTO_RESOLUTION,
+            inode_paths: InodePathCache::default(),
         }
     }
 
@@ -377,7 +439,9 @@ impl BtrfsReader {
         self
     }
 
-    pub fn sample(&self) -> Result<BtrfsMap> {
+    pub fn sample(&mut self) -> Result<BtrfsMap> {
+        let now = Instant::now();
+        self.inode_paths.expire(now);
         let f = File::open(&self.path).map_err(|e| self.io_error(&self.path, e))?;
 
         let fd = f.as_raw_fd();
@@ -453,7 +517,7 @@ impl BtrfsReader {
                 _ => {
                     let random_offset =
                         random_chunk.chunk_offset + (random_position - random_chunk.pos);
-                    let path = self.resolve(fd, random_offset, flags, &mut roots);
+                    let path = self.resolve(fd, random_offset, flags, &mut roots, now);
                     sample_tree.add(std::iter::once(DATA).chain(path.iter().map(String::as_str)));
                 }
             };
@@ -468,12 +532,19 @@ impl BtrfsReader {
 
     /// The path under `<DATA>` that the sample at logical address `offset` is
     /// counted under.
-    fn resolve(&self, fd: i32, offset: u64, flags: u64, roots: &mut Roots) -> Vec<String> {
+    fn resolve(
+        &mut self,
+        fd: i32,
+        offset: u64,
+        flags: u64,
+        roots: &mut Roots,
+        now: Instant,
+    ) -> Vec<String> {
         let mut path = Vec::new();
         btrfs_api::logical_ino(fd, offset, flags, |res| {
             path = match res {
                 Ok([]) => vec![NO_INODE.to_owned()],
-                Ok(inodes) => self.inodes_path(inodes, roots),
+                Ok(inodes) => self.inodes_path(inodes, roots, now),
                 Err(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT)) => {
                     vec![UNUSED.to_owned()]
                 }
@@ -492,12 +563,18 @@ impl BtrfsReader {
     /// The most representative path of the `inodes` that reference a sample.
     /// If none has a path: `<ERROR>` if looking up any of them failed, else
     /// `<NO_PATH>`.
-    fn inodes_path(&self, inodes: &[btrfs_api::LogicalInoItem], roots: &mut Roots) -> Vec<String> {
+    fn inodes_path(
+        &mut self,
+        inodes: &[btrfs_api::LogicalInoItem],
+        roots: &mut Roots,
+        now: Instant,
+    ) -> Vec<String> {
         let mut failed = false;
         for (root, inum) in representative_order(inodes) {
-            match roots.inode_path(root, inum) {
-                Ok(path) => return path,
-                Err(Error::SysError(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT))) => {}
+            let lookup = || roots.inode_path(root, inum);
+            match self.inode_paths.get(root, inum, now, lookup) {
+                Ok(Some(path)) => return path,
+                Ok(None) => {}
                 Err(e) => {
                     warn!(
                         self.logger,
