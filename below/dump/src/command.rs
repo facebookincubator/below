@@ -380,7 +380,7 @@ impl AggField<BtrfsModelFieldId> for BtrfsAggField {
         use model::BtrfsModelFieldId::*;
 
         match self {
-            Self::DiskUsage => vec![DiskFraction, DiskBytes],
+            Self::DiskUsage => vec![DiskFraction, DiskBytes, ReferencedBytes],
         }
     }
 }

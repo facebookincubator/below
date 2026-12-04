@@ -603,6 +603,7 @@ pub struct BtrfsModel {
     pub name: Option<String>,
     pub disk_fraction: Option<f64>,
     pub disk_bytes: Option<u64>,
+    pub referenced_bytes: Option<u64>,
 }
 
 impl BtrfsModel {
@@ -611,6 +612,7 @@ impl BtrfsModel {
             name: end.name.clone(),
             disk_fraction: end.disk_fraction,
             disk_bytes: end.disk_bytes,
+            referenced_bytes: end.referenced_bytes,
         }
     }
 }

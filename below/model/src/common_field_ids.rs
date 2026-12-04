@@ -172,6 +172,7 @@ pub const COMMON_MODEL_FIELD_IDS: &[&str] = &[
     "system.btrfs.<key>.name",
     "system.btrfs.<key>.disk_fraction",
     "system.btrfs.<key>.disk_bytes",
+    "system.btrfs.<key>.referenced_bytes",
     "cgroup.[path:/<cgroup_path>/.]name",
     "cgroup.[path:/<cgroup_path>/.]full_path",
     "cgroup.[path:/<cgroup_path>/.]inode_number",

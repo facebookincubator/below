@@ -19,12 +19,16 @@ use std::time::Instant;
 use nix::errno::Errno;
 
 use crate::BtrfsMap;
+use crate::BtrfsReader;
 use crate::DATA;
+use crate::ERROR;
 use crate::Error;
 use crate::INODE_PATH_TTL;
 use crate::InodePathCache;
 use crate::METADATA;
+use crate::NO_PATH;
 use crate::Result;
+use crate::Roots;
 use crate::SAMPLE_WINDOW;
 use crate::SampleTree;
 use crate::SampleWindow;
@@ -43,16 +47,17 @@ fn sample_tree_create_test() {
 #[test]
 fn sample_tree_add_empty_test() {
     let mut st = SampleTree::new();
-    st.add(std::iter::empty());
+    st.add(vec![Vec::new()]);
     assert_eq!(st.total, 1);
+    assert_eq!(st.referenced, 1);
     assert!(st.children.is_empty());
 }
 
 #[test]
 fn sample_tree_add_path_test() {
     let mut st = SampleTree::new();
-    st.add("path/to/split".split('/'));
-    st.add("another/path/to/split".split('/'));
+    st.add(vec![path("path/to/split")]);
+    st.add(vec![path("another/path/to/split")]);
     assert_eq!(st.total, 2);
     assert_eq!(st.children["path"].total, 1);
     assert_eq!(st.children["another"].total, 1);
@@ -61,7 +66,7 @@ fn sample_tree_add_path_test() {
 #[test]
 fn sample_tree_counts_leaf_test() {
     let mut st = SampleTree::new();
-    st.add("path/to/split".split('/'));
+    st.add(vec![path("path/to/split")]);
     assert_eq!(
         st.children["path"].children["to"].children["split"].total, 1,
         "the last path component (the file) should be counted"
@@ -71,10 +76,10 @@ fn sample_tree_counts_leaf_test() {
 #[test]
 fn sample_tree_convert_test() {
     let mut st = SampleTree::new();
-    st.add([DATA, "dir", "file"].into_iter());
-    st.add([DATA, "dir", "file"].into_iter());
-    st.add([DATA, UNUSED].into_iter());
-    st.add([METADATA].into_iter());
+    st.add(vec![path(&format!("{DATA}/dir/file"))]);
+    st.add(vec![path(&format!("{DATA}/dir/file"))]);
+    st.add(vec![path(&format!("{DATA}/{UNUSED}"))]);
+    st.add(vec![path(METADATA)]);
     let mut window = SampleWindow::default();
     window.push(st);
     // 4 samples over 400 bytes, so 1 sample is 25% and 100 bytes. A path is
@@ -105,10 +110,99 @@ fn fractions(map: &BtrfsMap) -> Vec<(&str, Option<f64>)> {
 
 fn tree(paths: &[&str]) -> SampleTree {
     let mut tree = SampleTree::new();
-    for path in paths {
-        tree.add(path.split('/'));
+    for p in paths {
+        tree.add(vec![path(p)]);
     }
     tree
+}
+
+#[test]
+fn sample_tree_referenced_test() {
+    // A sample referenced by three inodes, attributed to the first.
+    let mut st = SampleTree::new();
+    st.add(vec![path("A/file1"), path("A/file2"), path("B/file3")]);
+    let mut window = SampleWindow::default();
+    window.push(st);
+    // 1 sample over 100 bytes. It counts as referenced in full by every
+    // inode, so A references it twice.
+    let map = window.convert(100, None);
+    let sizes: Vec<(&str, Option<u64>, Option<u64>)> = map
+        .iter()
+        .map(|(key, stat)| (key.as_str(), stat.disk_bytes, stat.referenced_bytes))
+        .collect();
+    assert_eq!(
+        sizes,
+        [
+            ("A", Some(100), Some(200)),
+            ("A/file1", Some(100), Some(100)),
+            ("A/file2", Some(0), Some(100)),
+            ("B", Some(0), Some(100)),
+            ("B/file3", Some(0), Some(100)),
+        ]
+    );
+
+    // Paths are kept by the samples they reference, also if none is
+    // attributed to them.
+    assert!(window.convert(100, Some(0.5)).contains_key("B/file3"));
+}
+
+#[test]
+fn inodes_paths_test() {
+    let logger = slog::Logger::root(slog::Discard, slog::o!());
+    let mut reader = BtrfsReader::new_with_path("/".to_owned(), 0, 0.0, logger);
+    let now = Instant::now();
+    // A file in the top level subvolume, a copy made later in the same
+    // subvolume, a snapshot of the top level subvolume, and a copy in a
+    // subvolume created after that.
+    for (root, inum, p) in [
+        (5, 300, "var/cache/casd/blob"),
+        (5, 301, "tmp/blob"),
+        (256, 300, "snapshot/var/cache/casd/blob"),
+        (257, 257, "container/blob"),
+    ] {
+        reader
+            .inode_paths
+            .get(root, inum, now, || Ok(path(p)))
+            .unwrap();
+    }
+    reader
+        .inode_paths
+        .get(5, 259, now, || Err(sys_error(Errno::ENOENT)))
+        .unwrap();
+    // Anything not cached is looked up on an invalid fd and fails.
+    let mut roots = Roots::new(-1);
+    let item = |root, inum, offset| LogicalInoItem { inum, offset, root };
+
+    // An inode counts once whatever offsets it references, and paths come by
+    // subvolume id and then inode number, whatever the input order. So the
+    // source comes first, before its copy despite the shorter path, and
+    // before its snapshot despite the same inode number. An inode without a
+    // path counts as <NO_PATH>, after those with one.
+    let refs = [
+        item(257, 257, 0),
+        item(5, 301, 0),
+        item(256, 300, 0),
+        item(5, 259, 0),
+        item(5, 300, 0),
+        item(5, 301, 4096),
+    ];
+    assert_eq!(
+        reader.inodes_paths(&refs, &mut roots, now),
+        [
+            path("var/cache/casd/blob"),
+            path("tmp/blob"),
+            path("snapshot/var/cache/casd/blob"),
+            path("container/blob"),
+            path(NO_PATH),
+        ]
+    );
+
+    // With no path at all, an inode whose lookup failed comes first.
+    let refs = [item(5, 259, 0), item(5, 260, 0)];
+    assert_eq!(
+        reader.inodes_paths(&refs, &mut roots, now),
+        [path(ERROR), path(NO_PATH)]
+    );
 }
 
 #[test]

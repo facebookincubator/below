@@ -112,12 +112,15 @@ const NO_PATH: &str = "<NO_PATH>";
 /// logged.
 const ERROR: &str = "<ERROR>";
 
-// The SampleTree structure stores a hierarchical structure
-// of path names that we have some size estimations for. This
-// is supposed to follow the structure of files in the subvolume
+/// Counts of samples by path. Each node counts those of the paths under it, so
+/// both counts add up from children to parents.
 struct SampleTree {
-    // total number of samples under this tree.
+    /// Samples attributed to paths under this node. Each sample is attributed
+    /// to one path, the most representative of those referencing it.
     total: usize,
+    /// References to samples from paths under this node. A sample counts once
+    /// for each distinct inode referencing it, so this can exceed `total`.
+    referenced: usize,
     children: HashMap<String, SampleTree>,
 }
 
@@ -131,16 +134,29 @@ impl SampleTree {
     fn new() -> Self {
         Self {
             total: 0,
+            referenced: 0,
             children: HashMap::new(),
         }
     }
 
-    // path implements an iterator trait. This method is recursive and completes because path.next()
-    // consumes one path instance from the iterator at a time.
-    fn add<'a>(&mut self, mut path: impl Iterator<Item = &'a str>) {
-        self.total += 1;
-        if let Some(p) = path.next() {
-            self.children.entry(p.to_string()).or_default().add(path);
+    /// Counts a sample referenced by `paths`, one per distinct inode
+    /// referencing it, the first being the path it is attributed to.
+    fn add(&mut self, paths: Vec<Vec<String>>) {
+        for (i, path) in paths.into_iter().enumerate() {
+            let attributed = i == 0;
+            let mut node = &mut *self;
+            node.count(attributed);
+            for name in path {
+                node = node.children.entry(name).or_default();
+                node.count(attributed);
+            }
+        }
+    }
+
+    fn count(&mut self, attributed: bool) {
+        self.referenced += 1;
+        if attributed {
+            self.total += 1;
         }
     }
 }
@@ -172,8 +188,8 @@ impl SampleWindow {
         self.trees.iter().map(|tree| tree.total).sum()
     }
 
-    /// The paths that hold at least `min_disk_fraction` of the samples in the
-    /// window, with their share of `total_length` bytes.
+    /// The paths that reference at least `min_disk_fraction` of the samples in
+    /// the window, with their shares of `total_length` bytes.
     fn convert(&self, total_length: u64, min_disk_fraction: Option<f64>) -> BtrfsMap {
         let trees: Vec<&SampleTree> = self.trees.iter().collect();
         let mut btrfs_map = BtrfsMap::new();
@@ -190,8 +206,10 @@ impl SampleWindow {
 }
 
 /// Adds to `btrfs_map` the children of `trees`, which are the nodes at
-/// `base_path` in the trees of different intervals, that together hold at
-/// least `min_disk_fraction` of `total_samples`, and then their children.
+/// `base_path` in the trees of different intervals, that together reference
+/// at least `min_disk_fraction` of `total_samples`, and then their children.
+/// Since a path references every sample attributed to it, this keeps the
+/// paths that have that much of either.
 fn convert_trees(
     trees: &[&SampleTree],
     total_samples: usize,
@@ -208,11 +226,15 @@ fn convert_trees(
     }
 
     for (name, nodes) in by_name {
-        let samples: usize = nodes.iter().map(|node| node.total).sum();
-        let dfraction = samples as f64 / total_samples as f64;
-        if min_disk_fraction.is_some_and(|min_disk_fraction| dfraction < min_disk_fraction) {
+        let fraction = |count: fn(&SampleTree) -> usize| {
+            nodes.iter().map(|&node| count(node)).sum::<usize>() as f64 / total_samples as f64
+        };
+        let attributed = fraction(|node| node.total);
+        let referenced = fraction(|node| node.referenced);
+        if min_disk_fraction.is_some_and(|min_disk_fraction| referenced < min_disk_fraction) {
             continue;
         }
+        let bytes = |fraction: f64| (total_length as f64 * fraction) as u64;
 
         let path = if base_path.is_empty() {
             name.to_owned()
@@ -223,8 +245,9 @@ fn convert_trees(
             path.clone(),
             BtrfsStat {
                 name: Some(path.clone()),
-                disk_fraction: Some(dfraction * 100.0),
-                disk_bytes: Some((total_length as f64 * dfraction) as u64),
+                disk_fraction: Some(attributed * 100.0),
+                disk_bytes: Some(bytes(attributed)),
+                referenced_bytes: Some(bytes(referenced)),
             },
         );
         convert_trees(
@@ -433,6 +456,9 @@ pub struct BtrfsReader {
     samples_auto_resolution: u64,
     inode_paths: InodePathCache,
     window: SampleWindow,
+    /// Samples of the current interval with more references than LOGICAL_INO
+    /// returned.
+    truncated_samples: usize,
 }
 
 impl BtrfsReader {
@@ -455,6 +481,7 @@ impl BtrfsReader {
             samples_auto_resolution: DEFAULT_SAMPLES_AUTO_RESOLUTION,
             inode_paths: InodePathCache::default(),
             window: SampleWindow::default(),
+            truncated_samples: 0,
         }
     }
 
@@ -547,18 +574,32 @@ impl BtrfsReader {
 
             let random_chunk = &chunks[chunk_idx];
             match (random_chunk.chunk_type as u32) & btrfs_api::BTRFS_BLOCK_GROUP_TYPE_MASK {
-                btrfs_api::BTRFS_BLOCK_GROUP_METADATA => sample_tree.add(std::iter::once(METADATA)),
-                btrfs_api::BTRFS_BLOCK_GROUP_SYSTEM => sample_tree.add(std::iter::once(SYSTEM)),
+                btrfs_api::BTRFS_BLOCK_GROUP_METADATA => {
+                    sample_tree.add(vec![vec![METADATA.to_owned()]])
+                }
+                btrfs_api::BTRFS_BLOCK_GROUP_SYSTEM => {
+                    sample_tree.add(vec![vec![SYSTEM.to_owned()]])
+                }
                 // DATA, also when mixed with METADATA in one block group (small
                 // filesystems), whose tree blocks then count as <ERROR> since
                 // LOGICAL_INO fails on them with EINVAL.
                 _ => {
                     let random_offset =
                         random_chunk.chunk_offset + (random_position - random_chunk.pos);
-                    let path = self.resolve(fd, random_offset, flags, &mut roots, now);
-                    sample_tree.add(std::iter::once(DATA).chain(path.iter().map(String::as_str)));
+                    let paths = self.resolve(fd, random_offset, flags, &mut roots, now);
+                    sample_tree.add(paths);
                 }
             };
+        }
+
+        let truncated = std::mem::take(&mut self.truncated_samples);
+        if truncated > 0 {
+            warn!(
+                self.logger,
+                "{} of {} samples had more references than LOGICAL_INO returned, so their referenced size is undercounted, and they may be attributed to a less representative path",
+                truncated,
+                samples
+            );
         }
 
         self.window.push(sample_tree);
@@ -567,8 +608,8 @@ impl BtrfsReader {
             .convert(total_chunk_length, Some(self.min_pct / 100.0)))
     }
 
-    /// The path under `<DATA>` that the sample at logical address `offset` is
-    /// counted under.
+    /// The paths under `<DATA>` of the distinct inodes that reference the
+    /// sample at logical address `offset`, the one it is attributed to first.
     fn resolve(
         &mut self,
         fd: i32,
@@ -576,42 +617,55 @@ impl BtrfsReader {
         flags: u64,
         roots: &mut Roots,
         now: Instant,
-    ) -> Vec<String> {
-        let mut path = Vec::new();
+    ) -> Vec<Vec<String>> {
+        let mut paths = Vec::new();
         btrfs_api::logical_ino(fd, offset, flags, |res| {
-            path = match res {
-                Ok([]) => vec![NO_INODE.to_owned()],
-                Ok(inodes) => self.inodes_path(inodes, roots, now),
+            paths = match res {
+                Ok(btrfs_api::LogicalInoRefs { inodes: [], .. }) => {
+                    vec![vec![NO_INODE.to_owned()]]
+                }
+                Ok(refs) => {
+                    if refs.missed > 0 {
+                        self.truncated_samples += 1;
+                    }
+                    self.inodes_paths(refs.inodes, roots, now)
+                }
                 Err(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT)) => {
-                    vec![UNUSED.to_owned()]
+                    vec![vec![UNUSED.to_owned()]]
                 }
                 Err(e) => {
                     warn!(
                         self.logger,
                         "LOGICAL_INO returned error {} for random offset {} ", e, offset
                     );
-                    vec![ERROR.to_owned()]
+                    vec![vec![ERROR.to_owned()]]
                 }
             };
         });
-        path
+        paths
+            .into_iter()
+            .map(|path| std::iter::once(DATA.to_owned()).chain(path).collect())
+            .collect()
     }
 
-    /// The most representative path of the `inodes` that reference a sample.
-    /// If none has a path: `<ERROR>` if looking up any of them failed, else
-    /// `<NO_PATH>`.
-    fn inodes_path(
+    /// The paths of the distinct inodes among `inodes`, however many offsets
+    /// each references the sample at, the most representative first. Inodes
+    /// without a path count as `<NO_PATH>`, and those whose lookup failed as
+    /// `<ERROR>`, which comes first if no inode has a path.
+    fn inodes_paths(
         &mut self,
         inodes: &[btrfs_api::LogicalInoItem],
         roots: &mut Roots,
         now: Instant,
-    ) -> Vec<String> {
-        let mut failed = false;
-        for (root, inum) in representative_order(inodes) {
+    ) -> Vec<Vec<String>> {
+        let ids = representative_order(inodes);
+        let mut paths = Vec::with_capacity(ids.len());
+        let mut pathless = Vec::new();
+        for (root, inum) in ids {
             let lookup = || roots.inode_path(root, inum);
             match self.inode_paths.get(root, inum, now, lookup) {
-                Ok(Some(path)) => return path,
-                Ok(None) => {}
+                Ok(Some(path)) => paths.push(path),
+                Ok(None) => pathless.push(vec![NO_PATH.to_owned()]),
                 Err(e) => {
                     warn!(
                         self.logger,
@@ -620,15 +674,18 @@ impl BtrfsReader {
                         inum,
                         e
                     );
-                    failed = true;
+                    pathless.push(vec![ERROR.to_owned()]);
                 }
             }
         }
-        if failed {
-            vec![ERROR.to_owned()]
-        } else {
-            vec![NO_PATH.to_owned()]
+
+        if paths.is_empty()
+            && let Some(error) = pathless.iter().position(|path| path[0] == ERROR)
+        {
+            pathless.swap(0, error);
         }
+        paths.extend(pathless);
+        paths
     }
 
     fn io_error<P: AsRef<Path>>(&self, file_name: P, e: std::io::Error) -> Error {

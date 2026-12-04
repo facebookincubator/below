@@ -20,8 +20,16 @@ use serde::Serialize;
 #[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct BtrfsStat {
     pub name: Option<String>,
+    /// Share of the allocated space attributed to the path. Each sample is
+    /// attributed to one of the paths referencing it, so siblings add up to
+    /// their parent and the top level to 100%.
     pub disk_fraction: Option<f64>,
+    /// Bytes attributed to the path, as above.
     pub disk_bytes: Option<u64>,
+    /// Bytes referenced from the path. A sample counts in full for every
+    /// distinct inode referencing it (reflinks, snapshots), so siblings still
+    /// add up to their parent, but the total can exceed the allocated space.
+    pub referenced_bytes: Option<u64>,
 }
 
 pub type BtrfsMap = BTreeMap<String, BtrfsStat>;

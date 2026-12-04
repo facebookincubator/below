@@ -1657,6 +1657,7 @@ impl HasRenderConfig for model::BtrfsModel {
                 .format(Precision(1))
                 .suffix("%"),
             DiskBytes => rc.title("Approx Disk Bytes").format(ReadableSize),
+            ReferencedBytes => rc.title("Approx Referenced").format(ReadableSize),
         }
     }
 }

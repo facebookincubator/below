@@ -579,6 +579,7 @@ pub mod default_tabs {
     use model::BtrfsModelFieldId::DiskBytes;
     use model::BtrfsModelFieldId::DiskFraction;
     use model::BtrfsModelFieldId::Name;
+    use model::BtrfsModelFieldId::ReferencedBytes;
 
     use super::*;
 
@@ -587,6 +588,7 @@ pub mod default_tabs {
             ViewItem::from_default(Name),
             ViewItem::from_default(DiskFraction),
             ViewItem::from_default(DiskBytes),
+            ViewItem::from_default(ReferencedBytes),
         ])
     });
     pub enum SystemTabs {
@@ -707,6 +709,7 @@ mod tests {
                     name: Some(path.to_string()),
                     disk_fraction: Some(*pct),
                     disk_bytes: Some((*pct * 1024.0) as u64),
+                    ..Default::default()
                 };
                 (path.to_string(), bmodel)
             })

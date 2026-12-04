@@ -233,7 +233,8 @@ pub const SAMPLE_MODEL_JSON: &str = r#"
             "b_name": {
                 "name": "b_name",
                 "disk_fraction": 5.0,
-                "disk_bytes": 123
+                "disk_bytes": 123,
+                "referenced_bytes": 246
             }
         }
     },

@@ -85,11 +85,19 @@ pub struct LogicalInoItem {
 // the bindings were generated from.
 pub const BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT: u64 = 1 << 1;
 
+/// The references to a logical address that LOGICAL_INO_V2 returned.
+pub struct LogicalInoRefs<'a> {
+    /// As many references as fit in the result buffer.
+    pub inodes: &'a [LogicalInoItem],
+    /// How many references did not fit.
+    pub missed: u32,
+}
+
 pub fn logical_ino(
     fd: i32,
     logical: u64,
     flags: u64,
-    mut cb: impl FnMut(Result<&[LogicalInoItem]>),
+    mut cb: impl FnMut(Result<LogicalInoRefs<'_>>),
 ) {
     let mut data = WithMemAfter::<btrfs_data_container, 4096>::new();
 
@@ -109,7 +117,11 @@ pub fn logical_ino(
                     // (the elements of btrfs_data_container val are u64).
                     (data.elem_cnt / 3) as usize,
                 );
-                cb(Ok(inodes));
+                cb(Ok(LogicalInoRefs {
+                    inodes,
+                    // Counted in u64s too.
+                    missed: data.elem_missed / 3,
+                }));
             }
             Err(err) => {
                 cb(Err(Error::SysError(err)));
