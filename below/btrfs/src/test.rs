@@ -24,7 +24,8 @@ fn sample_tree_create_test() {
 fn sample_tree_add_empty_test() {
     let mut st = SampleTree::new();
     st.add(std::iter::empty());
-    assert_eq!(st.total, 0);
+    assert_eq!(st.total, 1);
+    assert!(st.children.is_empty());
 }
 
 #[test]
@@ -35,4 +36,26 @@ fn sample_tree_add_path_test() {
     assert_eq!(st.total, 2);
     assert_eq!(st.children["path"].total, 1);
     assert_eq!(st.children["another"].total, 1);
+}
+
+#[test]
+fn sample_tree_counts_leaf_test() {
+    let mut st = SampleTree::new();
+    st.add("path/to/split".split('/'));
+    assert_eq!(
+        st.children["path"].children["to"].children["split"].total, 1,
+        "the last path component (the file) should be counted"
+    );
+}
+
+#[test]
+fn sample_tree_convert_test() {
+    let mut st = SampleTree::new();
+    st.add("dir/file".split('/'));
+    st.add("dir/file".split('/'));
+    // 2 of 4 samples over 400 bytes: 50% and 200 bytes for both entries.
+    let map = st.convert(4, 400, None).expect("convert should succeed");
+    assert_eq!(map["/dir"].disk_fraction, Some(50.0));
+    assert_eq!(map["/dir/file"].disk_fraction, Some(50.0));
+    assert_eq!(map["/dir/file"].disk_bytes, Some(200));
 }

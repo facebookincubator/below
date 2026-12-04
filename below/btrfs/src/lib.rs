@@ -23,7 +23,6 @@ use std::rc::Rc;
 
 use rand_distr::Distribution;
 use rand_distr::Uniform;
-use slog::error;
 use slog::warn;
 
 pub mod btrfs_api;
@@ -114,8 +113,8 @@ impl SampleTree {
     // path implements an iterator trait. This method is recursive and completes because path.next()
     // consumes one path instance from the iterator at a time.
     fn add<'a>(&mut self, mut path: impl Iterator<Item = &'a str>) {
+        self.total += 1;
         if let Some(p) = path.next() {
-            self.total += 1;
             self.children.entry(p.to_string()).or_default().add(path);
         }
     }
@@ -197,25 +196,39 @@ impl Roots {
     }
 
     fn get_root(&mut self, root_id: u64) -> Result<Rc<Vec<String>>> {
-        match self.m.get(&root_id) {
-            Some(path) => Ok(Rc::clone(path)),
-            None => {
-                let root_backref = btrfs_api::find_root_backref(self.fd, root_id)?;
-                match root_backref {
-                    Some((name, parent_id)) => {
-                        let rec_root = self.get_root(parent_id)?;
-                        let mut path = Vec::clone(&rec_root);
-                        path.push(name);
-                        let path_rc = Rc::new(path);
-                        self.m.insert(root_id, path_rc.clone());
-                        Ok(path_rc)
-                    }
-                    None => Err(Error::SysError(btrfs_api::Error::SysError(
-                        nix::errno::Errno::ENOENT,
-                    ))),
-                }
-            }
+        if let Some(path) = self.m.get(&root_id) {
+            return Ok(Rc::clone(path));
         }
+        let Some(backref) = btrfs_api::find_root_backref(self.fd, root_id)? else {
+            return Err(Error::SysError(btrfs_api::Error::SysError(
+                nix::errno::Errno::ENOENT,
+            )));
+        };
+
+        let mut path = self.get_root(backref.parent_root)?.to_vec();
+        let mut dir_res = Ok(());
+        // INO_LOOKUP yields the directory's path relative to the parent
+        // subvolume's root, with a trailing '/' ("" for the root itself).
+        btrfs_api::ino_lookup(
+            self.fd,
+            backref.parent_root,
+            backref.dirid,
+            |res| match res {
+                Ok(dir) => path.extend(
+                    dir.to_string_lossy()
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ),
+                Err(e) => dir_res = Err(e),
+            },
+        );
+        dir_res?;
+        path.push(backref.name);
+
+        let path = Rc::new(path);
+        self.m.insert(root_id, Rc::clone(&path));
+        Ok(path)
     }
 }
 
