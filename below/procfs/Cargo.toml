@@ -13,7 +13,7 @@ license = "Apache-2.0"
 [dependencies]
 common = { package = "below-common", version = "0.11.0", path = "../common" }
 libc = "0.2.186"
-nix = { version = "0.31.3", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
+nix = { version = "0.32.0", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "pthread", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
 openat = "0.1.21"
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
