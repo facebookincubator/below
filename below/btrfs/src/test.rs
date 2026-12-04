@@ -15,6 +15,7 @@
 use crate::SampleTree;
 use crate::btrfs_api::LogicalInoItem;
 use crate::representative_order;
+use crate::sample_count;
 
 #[test]
 fn sample_tree_create_test() {
@@ -93,4 +94,17 @@ fn representative_order_test() {
     assert_eq!(representative_order(&refs), expected);
     refs.reverse();
     assert_eq!(representative_order(&refs), expected);
+}
+
+#[test]
+fn sample_count_test() {
+    const MIB: u64 = 1 << 20;
+    // A resolution of 0 keeps the fixed number of samples.
+    assert_eq!(sample_count(100, 1 << 40, 0), 100);
+    // 1 TiB at 32 MiB per sample needs 32768 samples.
+    assert_eq!(sample_count(100, 1 << 40, 32 * MIB), 32768);
+    // The fixed number of samples is the minimum.
+    assert_eq!(sample_count(100, 1 << 30, 32 * MIB), 100);
+    // Rounds up so that no sample stands for more than the resolution.
+    assert_eq!(sample_count(1, 33 * MIB, 32 * MIB), 2);
 }

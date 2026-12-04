@@ -666,6 +666,7 @@ pub fn record(
             enable_tc_stats: below_config.enable_tc_stats,
             process_stack_trace_filter: below_config.process_stack_trace_filter,
             btrfs_samples: below_config.btrfs_samples,
+            btrfs_samples_auto_resolution: below_config.btrfs_samples_auto_resolution,
             btrfs_min_pct: below_config.btrfs_min_pct,
             btrfs_commit_root: below_config.btrfs_commit_root,
             cgroup_re,

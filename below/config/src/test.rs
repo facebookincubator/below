@@ -348,3 +348,34 @@ fn test_config_btrfs_commit_root() {
         btrfs::CommitRootMode::Require
     );
 }
+
+#[test]
+fn test_config_btrfs_samples_auto_resolution() {
+    let parse = |value: &str| {
+        toml::from_str::<BelowConfig>(&format!("btrfs_samples_auto_resolution = {value}"))
+            .map(|config| config.btrfs_samples_auto_resolution)
+            .map_err(|e| e.to_string())
+    };
+
+    assert_eq!(BelowConfig::default().btrfs_samples_auto_resolution, 0);
+    assert_eq!(parse("33554432"), Ok(32 << 20));
+    assert_eq!(parse(r#""32MiB""#), Ok(32 << 20));
+    assert_eq!(parse(r#""32M""#), Ok(32 << 20));
+    assert_eq!(parse(r#""1 GiB""#), Ok(1 << 30));
+    assert_eq!(parse(r#""4096""#), Ok(4096));
+
+    // Decimal units are rejected rather than guessed at.
+    for invalid in [
+        r#""32MB""#,
+        r#""MiB""#,
+        r#""32 mib""#,
+        "-1",
+        r#""99999999T""#,
+    ] {
+        assert!(
+            parse(invalid).is_err(),
+            "{invalid} should not parse, got {:?}",
+            parse(invalid)
+        );
+    }
+}

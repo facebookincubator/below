@@ -60,6 +60,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const DEFAULT_ROOT: &str = "/";
 pub const DEFAULT_SAMPLES: u64 = 100;
 pub const DEFAULT_MIN_PCT: f64 = 0.0;
+/// Disabled: take a fixed number of samples.
+pub const DEFAULT_SAMPLES_AUTO_RESOLUTION: u64 = 0;
 
 /// Whether LOGICAL_INO_V2 resolves samples against the commit roots
 /// (BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT) or the current trees. Resolving against
@@ -199,6 +201,16 @@ fn representative_order(inodes: &[btrfs_api::LogicalInoItem]) -> Vec<(u64, u64)>
     ids
 }
 
+/// `min_samples`, or more if needed for each sample to stand for at most
+/// `resolution` of the `total` allocated bytes. A `resolution` of 0 disables
+/// the latter.
+fn sample_count(min_samples: u64, total: u64, resolution: u64) -> u64 {
+    match resolution {
+        0 => min_samples,
+        resolution => min_samples.max(total.div_ceil(resolution)),
+    }
+}
+
 // This structure contains for each btrfs instance a hashmap of the subvolume ids and
 // their respective paths.
 struct Roots {
@@ -283,6 +295,7 @@ pub struct BtrfsReader {
     path: PathBuf,
     logger: slog::Logger,
     commit_root: bool,
+    samples_auto_resolution: u64,
 }
 
 impl BtrfsReader {
@@ -302,6 +315,7 @@ impl BtrfsReader {
             path: p.into(),
             logger,
             commit_root: false,
+            samples_auto_resolution: DEFAULT_SAMPLES_AUTO_RESOLUTION,
         }
     }
 
@@ -309,6 +323,13 @@ impl BtrfsReader {
     /// `commit_root_supported` returned true for the same filesystem.
     pub fn with_commit_root(mut self, commit_root: bool) -> BtrfsReader {
         self.commit_root = commit_root;
+        self
+    }
+
+    /// Take enough samples that each one stands for at most this many bytes
+    /// of allocated space, but at least `samples`. 0 disables this.
+    pub fn with_samples_auto_resolution(mut self, bytes: u64) -> BtrfsReader {
+        self.samples_auto_resolution = bytes;
         self
     }
 
@@ -325,7 +346,6 @@ impl BtrfsReader {
             chunk_type: u64,
         }
 
-        let samples = self.samples;
         let mut chunks = Vec::<ChunkInfo>::new();
         let mut total_chunk_length = 0;
         let mut chunks_size = 0;
@@ -357,6 +377,11 @@ impl BtrfsReader {
         let mut total_samples = 0;
 
         let mut random_positions = Vec::new();
+        let samples = sample_count(
+            self.samples,
+            total_chunk_length,
+            self.samples_auto_resolution,
+        );
         for _ in 0..samples {
             random_positions.push(uniform.sample(&mut rng));
         }

@@ -40,6 +40,7 @@ pub struct CollectorOptions {
     pub enable_tc_stats: bool,
     pub process_stack_trace_filter: procfs::ProcessStackTraceFilter,
     pub btrfs_samples: u64,
+    pub btrfs_samples_auto_resolution: u64,
     pub btrfs_min_pct: f64,
     pub btrfs_commit_root: btrfs::CommitRootMode,
     pub cgroup_re: Option<Regex>,
@@ -64,6 +65,7 @@ impl Default for CollectorOptions {
             enable_tc_stats: false,
             process_stack_trace_filter: Default::default(),
             btrfs_samples: btrfs::DEFAULT_SAMPLES,
+            btrfs_samples_auto_resolution: btrfs::DEFAULT_SAMPLES_AUTO_RESOLUTION,
             btrfs_min_pct: btrfs::DEFAULT_MIN_PCT,
             btrfs_commit_root: Default::default(),
             cgroup_re: None,
@@ -234,6 +236,7 @@ fn collect_sample(
 ) -> Result<Sample> {
     let btrfs_reader =
         btrfs::BtrfsReader::new(options.btrfs_samples, options.btrfs_min_pct, logger.clone())
+            .with_samples_auto_resolution(options.btrfs_samples_auto_resolution)
             .with_commit_root(btrfs_commit_root);
     let ethtool_reader = ethtool::EthtoolReader::new();
     let ksm_reader = procfs::KsmReader::new();
