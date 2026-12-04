@@ -191,6 +191,7 @@ pub trait RecordStats: Send + Sync {
     fn report_collection_skew(&self) {}
     fn report_collection_time_ms(&self, _duration: Duration) {}
     fn report_writer_time_ms(&self, _duration: Duration) {}
+    fn report_btrfs_collection(&self, _duration: Duration, _samples: u64) {}
 }
 
 pub fn bump_memlock_rlimit() -> Result<()> {
@@ -789,6 +790,9 @@ pub fn record(
 
         let collect_duration = Instant::now().duration_since(collect_instant);
         stats.report_collection_time_ms(collect_duration);
+        if let Some(btrfs) = collector.take_btrfs_collection_stats() {
+            stats.report_btrfs_collection(btrfs.duration, btrfs.samples);
+        }
 
         // Sleep for at least 1s to avoid sample collision
         let sleep_duration = if interval > collect_duration {

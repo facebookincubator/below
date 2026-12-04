@@ -144,6 +144,11 @@ impl Collector {
         )
     }
 
+    /// What the last btrfs sample took, if one succeeded since the last call.
+    pub fn take_btrfs_collection_stats(&mut self) -> Option<btrfs::CollectionStats> {
+        self.btrfs_reader.as_mut()?.take_collection_stats()
+    }
+
     /// Collect a new `Sample`, returning an updated Model
     pub fn collect_and_update_model(&mut self) -> Result<Model> {
         let now = Instant::now();

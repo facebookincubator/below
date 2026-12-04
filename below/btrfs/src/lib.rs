@@ -15,6 +15,7 @@
 #![deny(clippy::all)]
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
@@ -26,6 +27,7 @@ use std::time::Instant;
 
 use rand_distr::Distribution;
 use rand_distr::Uniform;
+use slog::debug;
 use slog::warn;
 
 pub mod btrfs_api;
@@ -447,6 +449,29 @@ pub fn commit_root_supported(path: &Path) -> bool {
     supported
 }
 
+/// Where the time of one `BtrfsReader::sample` goes.
+#[derive(Default)]
+struct SampleStats {
+    logical_ino_calls: u64,
+    /// Including resolving the inodes it returns, which its callback does.
+    logical_ino_time: Duration,
+    /// Inodes resolved to a path, from the cache or with INO_LOOKUP, once per
+    /// sample however many offsets they reference it at.
+    inodes_resolved: u64,
+    inodes_time: Duration,
+    ino_lookup_calls: u64,
+    inodes: HashSet<(u64, u64)>,
+    slowest: Duration,
+}
+
+/// What one `BtrfsReader::sample` took, for the caller to report.
+#[derive(Clone, Copy, Debug)]
+pub struct CollectionStats {
+    pub duration: Duration,
+    /// The samples of that interval, not of the whole window.
+    pub samples: u64,
+}
+
 pub struct BtrfsReader {
     samples: u64,
     min_pct: f64,
@@ -459,6 +484,9 @@ pub struct BtrfsReader {
     /// Samples of the current interval with more references than LOGICAL_INO
     /// returned.
     truncated_samples: usize,
+    stats: SampleStats,
+    /// What the last `sample` took, until `take_collection_stats` takes it.
+    last_collection: Option<CollectionStats>,
 }
 
 impl BtrfsReader {
@@ -482,6 +510,8 @@ impl BtrfsReader {
             inode_paths: InodePathCache::default(),
             window: SampleWindow::default(),
             truncated_samples: 0,
+            stats: SampleStats::default(),
+            last_collection: None,
         }
     }
 
@@ -498,6 +528,11 @@ impl BtrfsReader {
     pub fn with_samples_auto_resolution(mut self, bytes: u64) -> BtrfsReader {
         self.samples_auto_resolution = bytes;
         self
+    }
+
+    /// What the last successful `sample` took, unless already taken.
+    pub fn take_collection_stats(&mut self) -> Option<CollectionStats> {
+        self.last_collection.take()
     }
 
     /// Takes the samples of an interval, and estimates usage from those of
@@ -602,10 +637,42 @@ impl BtrfsReader {
             );
         }
 
+        let interval_samples = sample_tree.total as u64;
         self.window.push(sample_tree);
-        Ok(self
+        let map = self
             .window
-            .convert(total_chunk_length, Some(self.min_pct / 100.0)))
+            .convert(total_chunk_length, Some(self.min_pct / 100.0));
+
+        let elapsed = now.elapsed();
+        self.last_collection = Some(CollectionStats {
+            duration: elapsed,
+            samples: interval_samples,
+        });
+        let stats = std::mem::take(&mut self.stats);
+        let logical_ino_time = stats.logical_ino_time.saturating_sub(stats.inodes_time);
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let us_each = |d: Duration, n: u64| d.as_secs_f64() * 1e6 / n.max(1) as f64;
+        debug!(
+            self.logger,
+            "btrfs sample took {:.1} ms for {} samples ({} in window) of {} GiB ({:.1} us each): LOGICAL_INO {} calls {:.1} ms ({:.1} us each), resolving {} inodes ({} distinct) {:.1} ms with {} from cache ({} cached) and {} INO_LOOKUP calls, slowest sample {:.2} ms",
+            ms(elapsed),
+            interval_samples,
+            self.window.samples(),
+            total_chunk_length >> 30,
+            us_each(elapsed, interval_samples),
+            stats.logical_ino_calls,
+            ms(logical_ino_time),
+            us_each(logical_ino_time, stats.logical_ino_calls),
+            stats.inodes_resolved,
+            stats.inodes.len(),
+            ms(stats.inodes_time),
+            stats.inodes_resolved - stats.ino_lookup_calls,
+            self.inode_paths.entries.len(),
+            stats.ino_lookup_calls,
+            ms(stats.slowest),
+        );
+
+        Ok(map)
     }
 
     /// The paths under `<DATA>` of the distinct inodes that reference the
@@ -618,6 +685,7 @@ impl BtrfsReader {
         roots: &mut Roots,
         now: Instant,
     ) -> Vec<Vec<String>> {
+        let start = Instant::now();
         let mut paths = Vec::new();
         btrfs_api::logical_ino(fd, offset, flags, |res| {
             paths = match res {
@@ -642,6 +710,10 @@ impl BtrfsReader {
                 }
             };
         });
+        let elapsed = start.elapsed();
+        self.stats.logical_ino_calls += 1;
+        self.stats.logical_ino_time += elapsed;
+        self.stats.slowest = self.stats.slowest.max(elapsed);
         paths
             .into_iter()
             .map(|path| std::iter::once(DATA.to_owned()).chain(path).collect())
@@ -658,11 +730,17 @@ impl BtrfsReader {
         roots: &mut Roots,
         now: Instant,
     ) -> Vec<Vec<String>> {
+        let start = Instant::now();
         let ids = representative_order(inodes);
+        self.stats.inodes_resolved += ids.len() as u64;
+
         let mut paths = Vec::with_capacity(ids.len());
         let mut pathless = Vec::new();
         for (root, inum) in ids {
-            let lookup = || roots.inode_path(root, inum);
+            let lookup = || {
+                self.stats.ino_lookup_calls += 1;
+                roots.inode_path(root, inum)
+            };
             match self.inode_paths.get(root, inum, now, lookup) {
                 Ok(Some(path)) => paths.push(path),
                 Ok(None) => pathless.push(vec![NO_PATH.to_owned()]),
@@ -685,6 +763,10 @@ impl BtrfsReader {
             pathless.swap(0, error);
         }
         paths.extend(pathless);
+        self.stats.inodes_time += start.elapsed();
+        self.stats
+            .inodes
+            .extend(inodes.iter().map(|inode| (inode.root, inode.inum)));
         paths
     }
 
