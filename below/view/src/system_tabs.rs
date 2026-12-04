@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use base_render::RenderConfigBuilder as Rc;
 use base_render::get_fixed_width;
 use common::util::get_prefix;
@@ -331,46 +335,111 @@ impl SystemTab for SystemBtrfs {
         }
     }
 
+    /// Rows form a tree of the sampled paths. Each row shows its path relative
+    /// to its parent row. Siblings are sorted largest first unless a sort
+    /// column is selected. Only the top level is expanded until toggled, and a
+    /// filter shows the matching paths and their ancestors, all expanded.
     fn get_rows(&self, state: &SystemState, _offset: Option<usize>) -> Vec<(StyledString, String)> {
-        if let Some(btrfs_model) = state.get_model().btrfs.as_ref() {
-            let mut subvolumes: Vec<&BtrfsModel> = btrfs_model.values().collect();
+        let model = state.get_model();
+        let Some(btrfs_model) = model.btrfs.as_ref() else {
+            return Vec::new();
+        };
 
-            if let Some(SystemStateFieldId::Btrfs(sort_order)) = state.sort_order.as_ref() {
-                model::sort_queriables(&mut subvolumes, sort_order, state.reverse);
+        let mut children: HashMap<&str, Vec<&BtrfsModel>> = HashMap::new();
+        for (path, bmodel) in btrfs_model {
+            children
+                .entry(btrfs_parent(btrfs_model, path))
+                .or_default()
+                .push(bmodel);
+        }
+        let (sort_field, reverse) = match state.sort_order.as_ref() {
+            Some(SystemStateFieldId::Btrfs(field)) => (field.clone(), state.reverse),
+            _ => (BtrfsModelFieldId::DiskBytes, true),
+        };
+        for siblings in children.values_mut() {
+            model::sort_queriables(siblings, &sort_field, reverse);
+        }
+
+        let filtered: Option<HashSet<&str>> = match &state.filter_info {
+            Some((SystemStateFieldId::Btrfs(field), filter)) => Some(
+                btrfs_model
+                    .iter()
+                    .filter(|(_, bmodel)| {
+                        bmodel
+                            .query(field)
+                            .is_none_or(|value| value.to_string().contains(filter))
+                    })
+                    .flat_map(|(path, _)| {
+                        path.match_indices('/')
+                            .map(|(idx, _)| &path[..idx])
+                            .chain(std::iter::once(path.as_str()))
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
+
+        let mut rows = Vec::new();
+        let mut stack: Vec<(&BtrfsModel, &str, usize)> =
+            children.get("").map_or_else(Vec::new, |top| {
+                top.iter().rev().map(|bmodel| (*bmodel, "", 1)).collect()
+            });
+        while let Some((bmodel, parent, depth)) = stack.pop() {
+            // An empty path would be its own parent and loop forever.
+            let Some(path) = bmodel.name.as_deref().filter(|path| !path.is_empty()) else {
+                continue;
+            };
+            if filtered.as_ref().is_some_and(|f| !f.contains(path)) {
+                continue;
             }
+            let collapsed = filtered.is_none()
+                && children.contains_key(path)
+                && (depth > BTRFS_EXPANDED_DEPTH) != state.toggled_btrfs_paths.contains(path);
 
-            subvolumes
-                .iter()
-                .filter(|bmodel| {
-                    if let Some((SystemStateFieldId::Btrfs(field), filter)) = &state.filter_info {
-                        match bmodel.query(field) {
-                            None => true,
-                            Some(value) => value.to_string().contains(filter),
-                        }
+            let name = path
+                .strip_prefix(parent)
+                .unwrap_or(path)
+                .trim_start_matches('/');
+            let line = enum_iterator::all::<BtrfsModelFieldId>().fold(
+                StyledString::new(),
+                |mut line, field_id| {
+                    let view_item = ViewItem::from_default(field_id.clone());
+                    line.append(if field_id == BtrfsModelFieldId::Name {
+                        view_item
+                            .update(Rc::new().indented_prefix(get_prefix(collapsed)))
+                            .config
+                            .render_indented(Some(name.to_owned().into()), depth)
                     } else {
-                        true
-                    }
-                })
-                .map(|bmodel| {
-                    (
-                        enum_iterator::all::<BtrfsModelFieldId>().fold(
-                            StyledString::new(),
-                            |mut line, field_id| {
-                                let view_item = ViewItem::from_default(field_id);
-                                let rendered = view_item.render(bmodel);
-                                line.append(rendered);
-                                line.append_plain(" ");
-                                line
-                            },
-                        ),
-                        bmodel.name.as_ref().expect("No name for row").clone(),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
+                        view_item.render(bmodel)
+                    });
+                    line.append_plain(" ");
+                    line
+                },
+            );
+            rows.push((line, path.to_owned()));
+
+            if !collapsed && let Some(siblings) = children.get(path) {
+                stack.extend(siblings.iter().rev().map(|child| (*child, path, depth + 1)));
+            }
+        }
+        rows
+    }
+}
+
+/// Tree depth (1 for top level paths) up to which btrfs paths are expanded
+/// unless toggled.
+const BTRFS_EXPANDED_DEPTH: usize = 1;
+
+/// The nearest ancestor of `path` that has its own row, or "" if there is none.
+fn btrfs_parent<'a>(btrfs_model: &BTreeMap<String, BtrfsModel>, path: &'a str) -> &'a str {
+    let mut parent = path;
+    while let Some(idx) = parent.rfind('/') {
+        parent = &parent[..idx];
+        if btrfs_model.contains_key(parent) {
+            return parent;
         }
     }
+    ""
 }
 
 // Wide enough for an indented mon group name like
@@ -535,6 +604,7 @@ mod tests {
     use model::ResctrlL3MonModel;
     use model::ResctrlModel;
     use model::ResctrlMonModel;
+    use model::system::SystemModel;
 
     use super::*;
 
@@ -618,6 +688,112 @@ mod tests {
         assert!(
             SystemResctrl.get_rows(&state, None).is_empty(),
             "absent resctrl data should yield no rows"
+        );
+    }
+
+    const BTRFS_PATHS: [(&str, f64); 5] = [
+        ("/a", 30.0),
+        ("/a/x", 10.0),
+        ("/a/y", 20.0),
+        ("/a/y/f", 20.0),
+        ("/b", 60.0),
+    ];
+
+    fn btrfs_state(paths: &[(&str, f64)]) -> SystemState {
+        let btrfs = paths
+            .iter()
+            .map(|(path, pct)| {
+                let bmodel = BtrfsModel {
+                    name: Some(path.to_string()),
+                    disk_fraction: Some(*pct),
+                    disk_bytes: Some((*pct * 1024.0) as u64),
+                };
+                (path.to_string(), bmodel)
+            })
+            .collect();
+        SystemState {
+            model: Arc::new(Mutex::new(SystemModel {
+                btrfs: Some(btrfs),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// (rendered row, row key) pairs.
+    fn btrfs_rows(state: &SystemState) -> Vec<(String, String)> {
+        SystemBtrfs::default()
+            .get_rows(state, None)
+            .into_iter()
+            .map(|(line, path)| (line.source().to_owned(), path))
+            .collect()
+    }
+
+    fn btrfs_keys(state: &SystemState) -> Vec<String> {
+        btrfs_rows(state)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    #[test]
+    fn test_btrfs_tree_default() {
+        let rows = btrfs_rows(&btrfs_state(&BTRFS_PATHS));
+        let keys: Vec<_> = rows.iter().map(|(_, path)| path.as_str()).collect();
+        // Largest sibling first; /a/y starts collapsed, so /a/y/f is hidden.
+        assert_eq!(keys, ["/b", "/a", "/a/y", "/a/x"]);
+        assert!(rows[1].0.starts_with("└─ a "), "got {:?}", rows[1].0);
+        assert!(rows[2].0.starts_with("   └+ y "), "got {:?}", rows[2].0);
+        assert!(rows[3].0.starts_with("   └─ x "), "got {:?}", rows[3].0);
+    }
+
+    #[test]
+    fn test_btrfs_tree_toggle() {
+        let mut state = btrfs_state(&BTRFS_PATHS);
+        state.toggled_btrfs_paths.insert("/a/y".to_owned());
+        assert_eq!(btrfs_keys(&state), ["/b", "/a", "/a/y", "/a/y/f", "/a/x"]);
+        state.toggled_btrfs_paths.insert("/a".to_owned());
+        assert_eq!(
+            btrfs_keys(&state),
+            ["/b", "/a"],
+            "collapsing /a should hide its subtree"
+        );
+    }
+
+    #[test]
+    fn test_btrfs_tree_sort_by_name() {
+        let mut state = btrfs_state(&BTRFS_PATHS);
+        state.sort_order = Some(SystemStateFieldId::Btrfs(BtrfsModelFieldId::Name));
+        assert_eq!(btrfs_keys(&state), ["/a", "/a/x", "/a/y", "/b"]);
+    }
+
+    #[test]
+    fn test_btrfs_tree_filter() {
+        let mut state = btrfs_state(&BTRFS_PATHS);
+        state.filter_info = Some((
+            SystemStateFieldId::Btrfs(BtrfsModelFieldId::Name),
+            "/y/".to_owned(),
+        ));
+        // Only /a/y/f matches; its ancestors are shown expanded, the rest hidden.
+        assert_eq!(btrfs_keys(&state), ["/a", "/a/y", "/a/y/f"]);
+    }
+
+    #[test]
+    fn test_btrfs_tree_missing_parent() {
+        let rows = btrfs_rows(&btrfs_state(&[("/a", 30.0), ("/a/b/c", 10.0)]));
+        // /a/b has no row, so /a/b/c is shown under /a as "b/c".
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1, "/a/b/c");
+        assert!(rows[1].0.starts_with("   └─ b/c "), "got {:?}", rows[1].0);
+    }
+
+    #[test]
+    fn test_btrfs_tree_empty_path() {
+        let state = btrfs_state(&[("", 10.0), ("/a", 30.0)]);
+        assert_eq!(
+            btrfs_keys(&state),
+            ["/a"],
+            "an empty path should be skipped"
         );
     }
 }

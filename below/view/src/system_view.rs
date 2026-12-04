@@ -52,6 +52,9 @@ use crate::system_view::default_tabs::SYSTEM_BTRFS_TAB;
 pub struct SystemState {
     pub filter_info: Option<(SystemStateFieldId, String)>,
     pub collapsed_disk: HashSet<String>,
+    /// Btrfs paths whose expanded/collapsed state differs from the default
+    /// (see `BTRFS_EXPANDED_DEPTH`).
+    pub toggled_btrfs_paths: HashSet<String>,
     pub model: Arc<Mutex<SystemModel>>,
     pub resctrl: Arc<Mutex<Option<ResctrlModel>>>,
     pub sort_order: Option<SystemStateFieldId>,
@@ -97,10 +100,7 @@ impl StateCommon for SystemState {
 
     fn is_filter_supported_from_tab_idx(&self, _tab: &str, idx: usize) -> bool {
         // we only enable str filtering for first col for System View
-        if idx == 0 {
-            return true;
-        }
-        false
+        idx == 0
     }
 
     fn get_tag_from_tab_idx(&self, tab: &str, idx: usize) -> Self::TagType {
@@ -238,6 +238,13 @@ impl SystemView {
                         .insert(idx.to_string());
                 }
 
+                view.refresh(c);
+            } else if view.get_tab_view().get_cur_selected() == "Btrfs" {
+                let mut state = view.state.lock().unwrap();
+                if !state.toggled_btrfs_paths.remove(idx) {
+                    state.toggled_btrfs_paths.insert(idx.to_string());
+                }
+                drop(state);
                 view.refresh(c);
             }
         });
