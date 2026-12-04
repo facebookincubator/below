@@ -179,6 +179,26 @@ impl SampleTree {
     }
 }
 
+/// The distinct inodes among the `inodes` that reference a sample, however
+/// many offsets each references it at, most representative first: by
+/// subvolume id, then inode number. The sample is attributed to the first that
+/// has a path, so that it is counted once however many inodes share its extent
+/// (reflinks, snapshots, dedupe), and to the same path in every interval. Both
+/// numbers are allocated in increasing order, so a snapshot, which keeps the
+/// inode numbers of its source, never comes before the source, and neither
+/// does a copy within a subvolume, however short its path. A copy does come
+/// first if it is in an older subvolume, e.g. the top level one, or was cloned
+/// into a file older than the source.
+fn representative_order(inodes: &[btrfs_api::LogicalInoItem]) -> Vec<(u64, u64)> {
+    let mut ids: Vec<(u64, u64)> = inodes
+        .iter()
+        .map(|inode| (inode.root, inode.inum))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 // This structure contains for each btrfs instance a hashmap of the subvolume ids and
 // their respective paths.
 struct Roots {
@@ -359,12 +379,13 @@ impl BtrfsReader {
                 btrfs_api::BTRFS_BLOCK_GROUP_DATA => {
                     let random_offset =
                         random_chunk.chunk_offset + (random_position - random_chunk.pos);
+                    let mut attributed = false;
                     let mut err = Ok(());
                     btrfs_api::logical_ino(fd, random_offset, flags, |res| match res {
                         Ok(inodes) => {
-                            for inode in inodes {
-                                btrfs_api::ino_lookup(fd, inode.root, inode.inum, |res| match res {
-                                    Ok(path) => match roots.get_root(inode.root) {
+                            for (root, inum) in representative_order(inodes) {
+                                btrfs_api::ino_lookup(fd, root, inum, |res| match res {
+                                    Ok(path) => match roots.get_root(root) {
                                         Ok(root_path) => {
                                             let root_path_it = root_path.iter().map(|s| s.as_str());
                                             let inode_path = path
@@ -373,6 +394,7 @@ impl BtrfsReader {
                                                 .split('/')
                                                 .filter(|s| !s.is_empty());
                                             sample_tree.add(root_path_it.chain(inode_path));
+                                            attributed = true;
                                         }
                                         Err(e) => {
                                             err = Err(e);
@@ -384,11 +406,14 @@ impl BtrfsReader {
                                             self.logger,
                                             "INO_LOOKUP Returned error {} for inode.root {} and inode.inum {}",
                                             e,
-                                            inode.root,
-                                            inode.inum
+                                            root,
+                                            inum
                                         );
                                     }
-                                })
+                                });
+                                if attributed || err.is_err() {
+                                    break;
+                                }
                             }
                         }
                         Err(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT)) => {}

@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::SampleTree;
+use crate::btrfs_api::LogicalInoItem;
+use crate::representative_order;
 
 #[test]
 fn sample_tree_create_test() {
@@ -58,4 +60,37 @@ fn sample_tree_convert_test() {
     assert_eq!(map["/dir"].disk_fraction, Some(50.0));
     assert_eq!(map["/dir/file"].disk_fraction, Some(50.0));
     assert_eq!(map["/dir/file"].disk_bytes, Some(200));
+}
+
+#[test]
+fn representative_order_test() {
+    assert!(representative_order(&[]).is_empty());
+
+    // A file in the top level subvolume, a copy made later in the same
+    // subvolume, a snapshot of the top level subvolume, and a copy in a
+    // subvolume created after that, which references the sample at two
+    // offsets.
+    let item = |root, inum, offset| LogicalInoItem { inum, offset, root };
+    let source = item(5, 300, 0);
+    let copy = item(5, 301, 0);
+    let snapshot = item(256, 300, 0);
+    let newer_subvolume = item(257, 257, 0);
+    let newer_subvolume_again = item(257, 257, 4096);
+
+    // Each inode comes once, and the source first: before its copy, which has
+    // a larger inode number, and before its snapshot, which has the same inode
+    // number but a larger subvolume id. Subvolume ids are compared first, since
+    // inode numbers of different subvolumes are unrelated. The input order
+    // doesn't matter.
+    let mut refs = [
+        newer_subvolume_again,
+        snapshot,
+        copy,
+        newer_subvolume,
+        source,
+    ];
+    let expected = [(5, 300), (5, 301), (256, 300), (257, 257)];
+    assert_eq!(representative_order(&refs), expected);
+    refs.reverse();
+    assert_eq!(representative_order(&refs), expected);
 }
