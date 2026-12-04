@@ -89,6 +89,26 @@ pub enum CommitRootMode {
     Never,
 }
 
+// Every sample is counted under the type of the chunk it falls in, and samples
+// in DATA chunks further under the path that references them or under a node
+// saying why there is none. These nodes are named in angle brackets, as in btdu,
+// to tell them apart from file names.
+const DATA: &str = "<DATA>";
+const METADATA: &str = "<METADATA>";
+const SYSTEM: &str = "<SYSTEM>";
+/// No extent covers the sample: space allocated to DATA chunks but unused,
+/// which a balance can return to unallocated space.
+const UNUSED: &str = "<UNUSED>";
+/// An extent covers the sample, but no inode references this part of it, e.g.
+/// the overwritten part of an extent whose other parts are still in use.
+const NO_INODE: &str = "<NO_INODE>";
+/// Only inodes without a path reference the sample, e.g. deleted files that are
+/// still open, or subvolumes that are deleted but not yet cleaned up.
+const NO_PATH: &str = "<NO_PATH>";
+/// Resolving the sample failed with an error other than the above, which is
+/// logged.
+const ERROR: &str = "<ERROR>";
+
 // The SampleTree structure stores a hierarchical structure
 // of path names that we have some size estimations for. This
 // is supposed to follow the structure of files in the subvolume
@@ -158,7 +178,11 @@ impl SampleTree {
                 _ => {}
             }
 
-            let path = format!("{}/{}", base_path, p);
+            let path = if base_path.is_empty() {
+                p.clone()
+            } else {
+                format!("{}/{}", base_path, p)
+            };
 
             let btrfs_stat = BtrfsStat {
                 name: Some(path.clone()),
@@ -261,6 +285,26 @@ impl Roots {
         let path = Rc::new(path);
         self.m.insert(root_id, Rc::clone(&path));
         Ok(path)
+    }
+
+    /// The path of inode `inum` of subvolume `root_id`, relative to the top
+    /// level subvolume.
+    fn inode_path(&mut self, root_id: u64, inum: u64) -> Result<Vec<String>> {
+        let mut res = Ok(Vec::new());
+        btrfs_api::ino_lookup(self.fd, root_id, inum, |path| {
+            res = path.map_err(Error::from).and_then(|path| {
+                let mut inode_path = self.get_root(root_id)?.to_vec();
+                inode_path.extend(
+                    path.to_str()
+                        .expect("Could not convert path to string")
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                );
+                Ok(inode_path)
+            });
+        });
+        res
     }
 }
 
@@ -401,61 +445,17 @@ impl BtrfsReader {
             let random_chunk = &chunks[chunk_idx];
             total_samples += 1;
             match (random_chunk.chunk_type as u32) & btrfs_api::BTRFS_BLOCK_GROUP_TYPE_MASK {
-                btrfs_api::BTRFS_BLOCK_GROUP_DATA => {
+                btrfs_api::BTRFS_BLOCK_GROUP_METADATA => sample_tree.add(std::iter::once(METADATA)),
+                btrfs_api::BTRFS_BLOCK_GROUP_SYSTEM => sample_tree.add(std::iter::once(SYSTEM)),
+                // DATA, also when mixed with METADATA in one block group (small
+                // filesystems), whose tree blocks then count as <ERROR> since
+                // LOGICAL_INO fails on them with EINVAL.
+                _ => {
                     let random_offset =
                         random_chunk.chunk_offset + (random_position - random_chunk.pos);
-                    let mut attributed = false;
-                    let mut err = Ok(());
-                    btrfs_api::logical_ino(fd, random_offset, flags, |res| match res {
-                        Ok(inodes) => {
-                            for (root, inum) in representative_order(inodes) {
-                                btrfs_api::ino_lookup(fd, root, inum, |res| match res {
-                                    Ok(path) => match roots.get_root(root) {
-                                        Ok(root_path) => {
-                                            let root_path_it = root_path.iter().map(|s| s.as_str());
-                                            let inode_path = path
-                                                .to_str()
-                                                .expect("Could not convert path to string")
-                                                .split('/')
-                                                .filter(|s| !s.is_empty());
-                                            sample_tree.add(root_path_it.chain(inode_path));
-                                            attributed = true;
-                                        }
-                                        Err(e) => {
-                                            err = Err(e);
-                                        }
-                                    },
-                                    Err(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT)) => {}
-                                    Err(e) => {
-                                        warn!(
-                                            self.logger,
-                                            "INO_LOOKUP Returned error {} for inode.root {} and inode.inum {}",
-                                            e,
-                                            root,
-                                            inum
-                                        );
-                                    }
-                                });
-                                if attributed || err.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT)) => {}
-                        Err(e) => {
-                            warn!(
-                                self.logger,
-                                "LOGICAL_INO returned error {} for random offset {} ",
-                                e,
-                                random_offset
-                            );
-                        }
-                    });
-                    err?;
+                    let path = self.resolve(fd, random_offset, flags, &mut roots);
+                    sample_tree.add(std::iter::once(DATA).chain(path.iter().map(String::as_str)));
                 }
-                btrfs_api::BTRFS_BLOCK_GROUP_METADATA => {}
-                btrfs_api::BTRFS_BLOCK_GROUP_SYSTEM => {}
-                _ => {}
             };
         }
 
@@ -464,6 +464,57 @@ impl BtrfsReader {
             total_chunk_length,
             Some(self.min_pct / 100.0),
         )
+    }
+
+    /// The path under `<DATA>` that the sample at logical address `offset` is
+    /// counted under.
+    fn resolve(&self, fd: i32, offset: u64, flags: u64, roots: &mut Roots) -> Vec<String> {
+        let mut path = Vec::new();
+        btrfs_api::logical_ino(fd, offset, flags, |res| {
+            path = match res {
+                Ok([]) => vec![NO_INODE.to_owned()],
+                Ok(inodes) => self.inodes_path(inodes, roots),
+                Err(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT)) => {
+                    vec![UNUSED.to_owned()]
+                }
+                Err(e) => {
+                    warn!(
+                        self.logger,
+                        "LOGICAL_INO returned error {} for random offset {} ", e, offset
+                    );
+                    vec![ERROR.to_owned()]
+                }
+            };
+        });
+        path
+    }
+
+    /// The most representative path of the `inodes` that reference a sample.
+    /// If none has a path: `<ERROR>` if looking up any of them failed, else
+    /// `<NO_PATH>`.
+    fn inodes_path(&self, inodes: &[btrfs_api::LogicalInoItem], roots: &mut Roots) -> Vec<String> {
+        let mut failed = false;
+        for (root, inum) in representative_order(inodes) {
+            match roots.inode_path(root, inum) {
+                Ok(path) => return path,
+                Err(Error::SysError(btrfs_api::Error::SysError(nix::errno::Errno::ENOENT))) => {}
+                Err(e) => {
+                    warn!(
+                        self.logger,
+                        "Resolving inode.root {} and inode.inum {} returned error {:?}",
+                        root,
+                        inum,
+                        e
+                    );
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            vec![ERROR.to_owned()]
+        } else {
+            vec![NO_PATH.to_owned()]
+        }
     }
 
     fn io_error<P: AsRef<Path>>(&self, file_name: P, e: std::io::Error) -> Error {

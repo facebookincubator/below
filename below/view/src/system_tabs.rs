@@ -788,6 +788,30 @@ mod tests {
     }
 
     #[test]
+    fn test_btrfs_tree_block_groups() {
+        let rows = btrfs_rows(&btrfs_state(&[
+            ("<DATA>", 90.0),
+            ("<DATA>/<UNUSED>", 30.0),
+            ("<DATA>/a", 60.0),
+            ("<DATA>/a/b", 60.0),
+            ("<METADATA>", 10.0),
+        ]));
+        let keys: Vec<_> = rows.iter().map(|(_, path)| path.as_str()).collect();
+        // Paths are nested under the block group they were sampled from.
+        assert_eq!(
+            keys,
+            ["<DATA>", "<DATA>/a", "<DATA>/<UNUSED>", "<METADATA>"]
+        );
+        assert!(rows[0].0.starts_with("└─ <DATA> "), "got {:?}", rows[0].0);
+        assert!(rows[1].0.starts_with("   └+ a "), "got {:?}", rows[1].0);
+        assert!(
+            rows[2].0.starts_with("   └─ <UNUSED> "),
+            "got {:?}",
+            rows[2].0
+        );
+    }
+
+    #[test]
     fn test_btrfs_tree_empty_path() {
         let state = btrfs_state(&[("", 10.0), ("/a", 30.0)]);
         assert_eq!(

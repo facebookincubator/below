@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::DATA;
+use crate::METADATA;
 use crate::SampleTree;
+use crate::UNUSED;
 use crate::btrfs_api::LogicalInoItem;
 use crate::representative_order;
 use crate::sample_count;
@@ -54,13 +57,32 @@ fn sample_tree_counts_leaf_test() {
 #[test]
 fn sample_tree_convert_test() {
     let mut st = SampleTree::new();
-    st.add("dir/file".split('/'));
-    st.add("dir/file".split('/'));
-    // 2 of 4 samples over 400 bytes: 50% and 200 bytes for both entries.
+    st.add([DATA, "dir", "file"].into_iter());
+    st.add([DATA, "dir", "file"].into_iter());
+    st.add([DATA, UNUSED].into_iter());
+    st.add([METADATA].into_iter());
+    // 4 samples over 400 bytes, so 1 sample is 25% and 100 bytes. A path is
+    // keyed by the node it is under followed by the path itself.
     let map = st.convert(4, 400, None).expect("convert should succeed");
-    assert_eq!(map["/dir"].disk_fraction, Some(50.0));
-    assert_eq!(map["/dir/file"].disk_fraction, Some(50.0));
-    assert_eq!(map["/dir/file"].disk_bytes, Some(200));
+    let fractions: Vec<(&str, Option<f64>)> = map
+        .iter()
+        .map(|(key, stat)| (key.as_str(), stat.disk_fraction))
+        .collect();
+    assert_eq!(
+        fractions,
+        [
+            ("<DATA>", Some(75.0)),
+            ("<DATA>/<UNUSED>", Some(25.0)),
+            ("<DATA>/dir", Some(50.0)),
+            ("<DATA>/dir/file", Some(50.0)),
+            ("<METADATA>", Some(25.0)),
+        ]
+    );
+    assert_eq!(map["<DATA>/dir/file"].disk_bytes, Some(200));
+    assert_eq!(
+        map["<DATA>/dir/file"].name.as_deref(),
+        Some("<DATA>/dir/file")
+    );
 }
 
 #[test]
