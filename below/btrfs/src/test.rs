@@ -18,13 +18,16 @@ use std::time::Instant;
 
 use nix::errno::Errno;
 
+use crate::BtrfsMap;
 use crate::DATA;
 use crate::Error;
 use crate::INODE_PATH_TTL;
 use crate::InodePathCache;
 use crate::METADATA;
 use crate::Result;
+use crate::SAMPLE_WINDOW;
 use crate::SampleTree;
+use crate::SampleWindow;
 use crate::UNUSED;
 use crate::btrfs_api;
 use crate::btrfs_api::LogicalInoItem;
@@ -72,15 +75,13 @@ fn sample_tree_convert_test() {
     st.add([DATA, "dir", "file"].into_iter());
     st.add([DATA, UNUSED].into_iter());
     st.add([METADATA].into_iter());
+    let mut window = SampleWindow::default();
+    window.push(st);
     // 4 samples over 400 bytes, so 1 sample is 25% and 100 bytes. A path is
     // keyed by the node it is under followed by the path itself.
-    let map = st.convert(4, 400, None).expect("convert should succeed");
-    let fractions: Vec<(&str, Option<f64>)> = map
-        .iter()
-        .map(|(key, stat)| (key.as_str(), stat.disk_fraction))
-        .collect();
+    let map = window.convert(400, None);
     assert_eq!(
-        fractions,
+        fractions(&map),
         [
             ("<DATA>", Some(75.0)),
             ("<DATA>/<UNUSED>", Some(25.0)),
@@ -93,6 +94,63 @@ fn sample_tree_convert_test() {
     assert_eq!(
         map["<DATA>/dir/file"].name.as_deref(),
         Some("<DATA>/dir/file")
+    );
+}
+
+fn fractions(map: &BtrfsMap) -> Vec<(&str, Option<f64>)> {
+    map.iter()
+        .map(|(key, stat)| (key.as_str(), stat.disk_fraction))
+        .collect()
+}
+
+fn tree(paths: &[&str]) -> SampleTree {
+    let mut tree = SampleTree::new();
+    for path in paths {
+        tree.add(path.split('/'));
+    }
+    tree
+}
+
+#[test]
+fn sample_window_test() {
+    let mut window = SampleWindow::default();
+    window.push(tree(&["d/x", "d/y"]));
+    window.push(tree(&["d/x", "e"]));
+    // 4 samples over 400 bytes, counted together whichever interval they are
+    // from.
+    let map = window.convert(400, None);
+    assert_eq!(
+        fractions(&map),
+        [
+            ("d", Some(75.0)),
+            ("d/x", Some(50.0)),
+            ("d/y", Some(25.0)),
+            ("e", Some(25.0)),
+        ]
+    );
+    assert_eq!(map["d/x"].disk_bytes, Some(200));
+
+    // The minimum applies to the samples of all intervals together: d/y has
+    // half of the first interval's samples, but a quarter of all.
+    assert_eq!(
+        fractions(&window.convert(400, Some(0.3))),
+        [("d", Some(75.0)), ("d/x", Some(50.0))]
+    );
+
+    // Only the last SAMPLE_WINDOW intervals count, so once the first one is
+    // dropped, d/y is gone. That leaves the 2 samples of the second interval
+    // and 6 in each of the 5 after it.
+    for _ in 1..SAMPLE_WINDOW {
+        window.push(tree(&["e"; 6]));
+    }
+    assert_eq!(window.samples(), 32);
+    assert_eq!(
+        fractions(&window.convert(3200, None)),
+        [
+            ("d", Some(3.125)),
+            ("d/x", Some(3.125)),
+            ("e", Some(96.875))
+        ]
     );
 }
 

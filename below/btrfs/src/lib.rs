@@ -15,6 +15,7 @@
 #![deny(clippy::all)]
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -142,68 +143,98 @@ impl SampleTree {
             self.children.entry(p.to_string()).or_default().add(path);
         }
     }
+}
 
-    // This method parses the sample tree and outputs the paths corresponding to subvolumes that occupy
-    // more than min_disk_fraction of the disk.
-    fn convert(
-        &self,
-        total_samples: usize,
-        total_length: u64,
-        min_disk_fraction: Option<f64>,
-    ) -> Result<BtrfsMap> {
-        let mut btrfs_map: BtrfsMap = Default::default();
-        self.convert_internal(
+/// How many intervals each estimate is made from. Each interval takes this
+/// fraction of the samples.
+const SAMPLE_WINDOW: usize = 6;
+
+/// The samples of the last `SAMPLE_WINDOW` intervals. Samples are drawn
+/// independently, so for usage that did not change meanwhile, the samples of
+/// several intervals together are as accurate as as many taken at once. Usage
+/// that changed shows up gradually as the window moves.
+#[derive(Default)]
+struct SampleWindow {
+    trees: VecDeque<SampleTree>,
+}
+
+impl SampleWindow {
+    /// Adds the samples of an interval, dropping those of the oldest one once
+    /// the window is full.
+    fn push(&mut self, tree: SampleTree) {
+        if self.trees.len() == SAMPLE_WINDOW {
+            self.trees.pop_front();
+        }
+        self.trees.push_back(tree);
+    }
+
+    fn samples(&self) -> usize {
+        self.trees.iter().map(|tree| tree.total).sum()
+    }
+
+    /// The paths that hold at least `min_disk_fraction` of the samples in the
+    /// window, with their share of `total_length` bytes.
+    fn convert(&self, total_length: u64, min_disk_fraction: Option<f64>) -> BtrfsMap {
+        let trees: Vec<&SampleTree> = self.trees.iter().collect();
+        let mut btrfs_map = BtrfsMap::new();
+        convert_trees(
+            &trees,
+            self.samples(),
+            total_length,
+            min_disk_fraction,
+            "",
+            &mut btrfs_map,
+        );
+        btrfs_map
+    }
+}
+
+/// Adds to `btrfs_map` the children of `trees`, which are the nodes at
+/// `base_path` in the trees of different intervals, that together hold at
+/// least `min_disk_fraction` of `total_samples`, and then their children.
+fn convert_trees(
+    trees: &[&SampleTree],
+    total_samples: usize,
+    total_length: u64,
+    min_disk_fraction: Option<f64>,
+    base_path: &str,
+    btrfs_map: &mut BtrfsMap,
+) {
+    let mut by_name: HashMap<&str, Vec<&SampleTree>> = HashMap::new();
+    for &tree in trees {
+        for (name, child) in &tree.children {
+            by_name.entry(name.as_str()).or_default().push(child);
+        }
+    }
+
+    for (name, nodes) in by_name {
+        let samples: usize = nodes.iter().map(|node| node.total).sum();
+        let dfraction = samples as f64 / total_samples as f64;
+        if min_disk_fraction.is_some_and(|min_disk_fraction| dfraction < min_disk_fraction) {
+            continue;
+        }
+
+        let path = if base_path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{base_path}/{name}")
+        };
+        btrfs_map.insert(
+            path.clone(),
+            BtrfsStat {
+                name: Some(path.clone()),
+                disk_fraction: Some(dfraction * 100.0),
+                disk_bytes: Some((total_length as f64 * dfraction) as u64),
+            },
+        );
+        convert_trees(
+            &nodes,
             total_samples,
             total_length,
             min_disk_fraction,
-            "".to_string(),
-            &mut btrfs_map,
-        )?;
-
-        Ok(btrfs_map)
-    }
-
-    fn convert_internal(
-        &self,
-        total_samples: usize,
-        total_length: u64,
-        min_disk_fraction: Option<f64>,
-        base_path: String,
-        btrfs_map: &mut BtrfsMap,
-    ) -> Result<()> {
-        for (p, child_tree) in &self.children {
-            let dfraction = (child_tree.total as f64) / (total_samples as f64);
-            let dbytes = (total_length as f64 * dfraction) as u64;
-
-            match min_disk_fraction {
-                Some(min_disk_fraction) if dfraction < min_disk_fraction => continue,
-                _ => {}
-            }
-
-            let path = if base_path.is_empty() {
-                p.clone()
-            } else {
-                format!("{}/{}", base_path, p)
-            };
-
-            let btrfs_stat = BtrfsStat {
-                name: Some(path.clone()),
-                disk_fraction: Some(dfraction * 100.0),
-                disk_bytes: Some(dbytes),
-            };
-
-            btrfs_map.insert(path.clone(), btrfs_stat);
-
-            child_tree.convert_internal(
-                total_samples,
-                total_length,
-                min_disk_fraction,
-                path,
-                btrfs_map,
-            )?;
-        }
-
-        Ok(())
+            &path,
+            btrfs_map,
+        );
     }
 }
 
@@ -401,6 +432,7 @@ pub struct BtrfsReader {
     commit_root: bool,
     samples_auto_resolution: u64,
     inode_paths: InodePathCache,
+    window: SampleWindow,
 }
 
 impl BtrfsReader {
@@ -422,6 +454,7 @@ impl BtrfsReader {
             commit_root: false,
             samples_auto_resolution: DEFAULT_SAMPLES_AUTO_RESOLUTION,
             inode_paths: InodePathCache::default(),
+            window: SampleWindow::default(),
         }
     }
 
@@ -433,12 +466,18 @@ impl BtrfsReader {
     }
 
     /// Take enough samples that each one stands for at most this many bytes
-    /// of allocated space, but at least `samples`. 0 disables this.
+    /// of allocated space, but at least `samples`, spread over intervals as
+    /// described at `sample`. 0 disables this.
     pub fn with_samples_auto_resolution(mut self, bytes: u64) -> BtrfsReader {
         self.samples_auto_resolution = bytes;
         self
     }
 
+    /// Takes the samples of an interval, and estimates usage from those of
+    /// the last `SAMPLE_WINDOW` intervals together. Each interval takes
+    /// 1/`SAMPLE_WINDOW` of the samples asked for with `samples` and
+    /// `with_samples_auto_resolution`, so that once the window is full,
+    /// estimates are made from all of them, and reflect usage over the window.
     pub fn sample(&mut self) -> Result<BtrfsMap> {
         let now = Instant::now();
         self.inode_paths.expire(now);
@@ -482,14 +521,14 @@ impl BtrfsReader {
         let mut rng = rand::rng();
 
         let mut sample_tree = SampleTree::new();
-        let mut total_samples = 0;
 
         let mut random_positions = Vec::new();
         let samples = sample_count(
             self.samples,
             total_chunk_length,
             self.samples_auto_resolution,
-        );
+        )
+        .div_ceil(SAMPLE_WINDOW as u64);
         for _ in 0..samples {
             random_positions.push(uniform.sample(&mut rng));
         }
@@ -507,7 +546,6 @@ impl BtrfsReader {
             }
 
             let random_chunk = &chunks[chunk_idx];
-            total_samples += 1;
             match (random_chunk.chunk_type as u32) & btrfs_api::BTRFS_BLOCK_GROUP_TYPE_MASK {
                 btrfs_api::BTRFS_BLOCK_GROUP_METADATA => sample_tree.add(std::iter::once(METADATA)),
                 btrfs_api::BTRFS_BLOCK_GROUP_SYSTEM => sample_tree.add(std::iter::once(SYSTEM)),
@@ -523,11 +561,10 @@ impl BtrfsReader {
             };
         }
 
-        sample_tree.convert(
-            total_samples,
-            total_chunk_length,
-            Some(self.min_pct / 100.0),
-        )
+        self.window.push(sample_tree);
+        Ok(self
+            .window
+            .convert(total_chunk_length, Some(self.min_pct / 100.0)))
     }
 
     /// The path under `<DATA>` that the sample at logical address `offset` is

@@ -48,9 +48,12 @@ pub struct BelowConfig {
     pub enable_gpu_stats: bool,
     pub use_rgpu_for_gpu_stats: bool,
     pub enable_btrfs_stats: bool,
+    /// How many btrfs samples to estimate usage from. They are spread over
+    /// the last 6 intervals: each interval takes a sixth of them, and usage is
+    /// estimated from those of the last 6 intervals together.
     pub btrfs_samples: u64,
-    /// If non-zero, take enough btrfs samples per interval that each one
-    /// stands for at most this many bytes of allocated space, with
+    /// If non-zero, take enough btrfs samples that each one stands for at
+    /// most this many bytes of allocated space, with
     /// `btrfs_samples` as the minimum. Either a number of bytes or a size
     /// with a binary unit, e.g. "32MiB". The number of samples grows with the
     /// allocated space (1 TiB at "32MiB" takes 32768), and so does the number
