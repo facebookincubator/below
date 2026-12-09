@@ -71,10 +71,7 @@ impl StateCommon for CgroupState {
 
     fn is_filter_supported_from_tab_idx(&self, _tab: &str, idx: usize) -> bool {
         // we only enable str filtering for first col (the rest are numeric cols)
-        if idx == 0 {
-            return true;
-        }
-        false
+        idx == 0
     }
 
     fn get_tag_from_tab_idx(&self, tab: &str, idx: usize) -> Self::TagType {
