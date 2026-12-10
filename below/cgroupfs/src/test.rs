@@ -565,6 +565,27 @@ fn test_io_stat_no_read_write_io() {
 }
 
 #[test]
+fn test_io_stat_only_unknown_keys() {
+    let cgroup = TestCgroup::new();
+    cgroup.create_file_with_content(
+        "io.stat",
+        b"7:0  missed=0 total=0 depth=max\n253:0 rbytes=531 wbytes=162379 rios=61 wios=81 dbytes=0 dios=0 missed=0 total=0 depth=max\n",
+    );
+
+    let cgroup_reader = cgroup.get_reader();
+    let val = cgroup_reader
+        .read_io_stat()
+        .expect("Failed to read io.stat");
+    assert_eq!(val.len(), 1);
+    assert_eq!(
+        val["253:0"]
+            .rbytes
+            .expect("Failed to populate rbytes field"),
+        531
+    );
+}
+
+#[test]
 fn test_io_stat_parse_failure() {
     let cgroup = TestCgroup::new();
     cgroup.create_file_with_content("io.stat", b"usage_usec 1234\n");

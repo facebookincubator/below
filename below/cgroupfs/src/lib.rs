@@ -936,8 +936,9 @@ macro_rules! name_key_equal_value_format {
                             [ $($field,)* ]
                         )
                     }
+                    // Skip lines with no keys that we know
                     if s == $struct::default() {
-                        return Err(r.invalid_file_format(file_name));
+                      continue
                     }
                     map.insert(first_item.to_string(), s);
                 }
