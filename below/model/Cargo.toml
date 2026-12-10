@@ -20,6 +20,7 @@ enum-iterator = "2.3.0"
 ethtool = { package = "below-ethtool", version = "0.11.0", path = "../ethtool" }
 gpu-stats = { package = "below-gpu-stats", version = "0.11.0", path = "../gpu_stats" }
 hostname = "0.4.2"
+libc = "0.2.186"
 os_info = "3.15.0"
 procfs = { package = "fb_procfs", version = "0.11.0", path = "../procfs" }
 regex = "1.13.1"
