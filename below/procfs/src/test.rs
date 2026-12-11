@@ -1253,6 +1253,37 @@ nonvoluntary_ctxt_switches:	37733";
     );
 }
 
+#[test]
+fn test_read_all_pids_without_io_accounting() {
+    let stat = b"74718 (bash) S 44786 74718 74718 34820 3561868 4194304 31346884 614468259 3 23315 14474 10887 1967513 339861 20 0 1 0 102803 224440320 12725 18446744073709551615 93972706258944 93972707333076 140732465518320 0 0 0 65536 3670020 1266777851 0 0 0 17 12 0 0 7 0 0 93972709432552 93972709479876 93972709523456 140732465525073 140732465525079 140732465525079 140732465528814 0";
+    let status = b"Name:\tbash\nVmSize:\t 1381532 kB\n";
+
+    // No pid has an io file, as on a kernel without CONFIG_TASK_IO_ACCOUNTING.
+    let procfs = TestProcfs::new();
+    for pid in [1024, 1025] {
+        procfs.create_pid_file_with_content(pid, "stat", stat);
+        procfs.create_pid_file_with_content(pid, "status", status);
+    }
+    procfs.create_pid_file_with_content(1024, "cgroup", b"0::/system.slice\n");
+    procfs.create_pid_file_with_content(1024, "cmdline", b"bash\0");
+
+    let pidmap = procfs
+        .get_reader()
+        .read_all_pids(&Default::default())
+        .expect("Failed to get all pids");
+
+    assert_eq!(
+        pidmap[&1024].io,
+        PidIo::default(),
+        "a pid without an io file is kept with empty io"
+    );
+    assert_eq!(pidmap[&1024].stat.comm, Some("bash".to_string()));
+    assert!(
+        !pidmap.contains_key(&1025),
+        "1025 has no cgroup file, as if it exited mid-read, so it is skipped"
+    );
+}
+
 fn write_net_map(netsysfs: &TestProcfs) {
     for interface in &["enp1s0", "enp2s0"] {
         netsysfs.create_net_stat_file_with_content(interface, "collisions", 1);

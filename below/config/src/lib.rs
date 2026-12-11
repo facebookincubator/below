@@ -73,6 +73,10 @@ pub struct BelowConfig {
     pub enable_cgroup_bpf: bool,
     pub process_stack_trace_filter: ProcessStackTraceFilter,
     pub mlock_record: bool,
+    /// Skip the eBPF exitstats program, for kernels that cannot load it.
+    /// Processes that exit between samples are then not recorded. Same as
+    /// `below record --disable-exitstats`, and also applies to `below live`.
+    pub disable_exitstats: bool,
 }
 
 impl Default for BelowConfig {
@@ -98,6 +102,7 @@ impl Default for BelowConfig {
             enable_cgroup_bpf: false,
             process_stack_trace_filter: Default::default(),
             mlock_record: false,
+            disable_exitstats: false,
         }
     }
 }

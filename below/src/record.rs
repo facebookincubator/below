@@ -592,6 +592,7 @@ pub fn record(
         writer_buffer_size,
         watchdog_timeout_s,
     } = *args;
+    let disable_exitstats = disable_exitstats || below_config.disable_exitstats;
     let interval = Duration::from_secs(interval_s);
     let retention = retain_for_s.map(Duration::from_secs);
     let skew_detection_threshold = Duration::from_millis(skew_detection_threshold_ms);

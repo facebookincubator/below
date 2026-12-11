@@ -1093,16 +1093,15 @@ impl ProcReader {
             }
 
             match self.read_pid_io_from_path(entry.path()) {
-                Err(Error::IoError(_, ref e))
-                    if e.raw_os_error().is_some_and(|ec| {
-                        ec == ENOENT || ec == ESRCH
-                    }) =>
-                {
+                Err(Error::IoError(_, ref e)) if e.raw_os_error() == Some(ESRCH) => {
                     continue;
                 }
+                // Leave io info empty on EACCES (/proc/pid/io requires elevated perms) and on
+                // ENOENT: kernels built without CONFIG_TASK_IO_ACCOUNTING have no io file for
+                // any pid. A pid that exited is still skipped by the reads that follow.
                 Err(Error::IoError(_, ref e))
-                    // EACCES (b/c /proc/pid/io requires elevated perms due to security concerns). Just leave io info empty
-                    if e.raw_os_error() == Some(EACCES) => {}
+                    if e.raw_os_error()
+                        .is_some_and(|ec| ec == ENOENT || ec == EACCES) => {}
                 res => pidinfo.io = res?,
             }
 

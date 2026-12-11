@@ -788,7 +788,12 @@ fn live_local(
         );
     };
 
-    let (exit_buffer, bpf_errs) = record::start_exitstat(logger.clone(), debug);
+    let disable_exitstats = below_config.disable_exitstats;
+    let (exit_buffer, bpf_errs) = if disable_exitstats {
+        (Arc::new(Mutex::new(procfs::PidMap::new())), None)
+    } else {
+        record::start_exitstat(logger.clone(), debug)
+    };
     let mut bpf_err_warned = false;
 
     let cgroup_bpf = record::start_cgroup_bpf_or_read_files(&logger, below_config, debug);
@@ -844,7 +849,7 @@ fn live_local(
         .name("live_collector".to_owned())
         .spawn(move || {
             loop {
-                if !bpf_err_warned {
+                if !disable_exitstats && !bpf_err_warned {
                     bpf_err_warned = record::check_for_exitstat_errors(
                         &logger,
                         bpf_errs
