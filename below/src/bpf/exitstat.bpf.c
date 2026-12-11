@@ -43,7 +43,7 @@ struct metadata {
   pid_t tid; // thread (task) ID
   pid_t ppid; // parent process ID
   pid_t pgrp; // process group ID
-  uint32_t sid; // session ID
+  pid_t sid; // session ID
   uint32_t cpu; // CPU task is running on
   char comm[TASK_COMM_LEN]; // process name
 };
@@ -132,8 +132,8 @@ int tracepoint__sched__sched_process_exit(
 
   data->meta.tid = pid_tgid & 0xFFFFFFFF;
   data->meta.ppid = task->real_parent->tgid;
-  data->meta.pgrp = task->group_leader->tgid;
-  data->meta.sid = task->sessionid;
+  data->meta.pgrp = task->signal->pids[PIDTYPE_PGID]->numbers[0].nr;
+  data->meta.sid = task->signal->pids[PIDTYPE_SID]->numbers[0].nr;
   data->meta.cpu = task_cpu(task);
   bpf_get_current_comm(&data->meta.comm, sizeof(data->meta.comm));
 
