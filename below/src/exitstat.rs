@@ -83,6 +83,16 @@ fn lost_event_delta(previous: &mut u64, current: u64) -> u64 {
     delta
 }
 
+// epoll_wait() fails with EINTR when a signal handler runs on this thread, and
+// also when the process is stopped or frozen and then resumed. The events stay
+// in the ring buffer until they are consumed, so the caller can poll again.
+fn ignore_interrupted(result: libbpf_rs::Result<()>) -> libbpf_rs::Result<()> {
+    match result {
+        Err(error) if error.kind() == libbpf_rs::ErrorKind::Interrupted => Ok(()),
+        result => result,
+    }
+}
+
 pub struct ExitstatDriver {
     logger: slog::Logger,
     debug: bool,
@@ -211,7 +221,7 @@ impl ExitstatDriver {
         let mut last_lost_check = Instant::now();
 
         loop {
-            ring.poll(Duration::from_millis(100))
+            ignore_interrupted(ring.poll(Duration::from_millis(100)))
                 .context("Error polling ring buffer")?;
             if last_lost_check.elapsed() < Duration::from_secs(1) {
                 continue;
@@ -244,6 +254,14 @@ mod tests {
         previous[0] = u64::MAX;
         assert_eq!(lost_event_delta(&mut previous[0], 1), 2);
         assert_eq!(previous, [1, 1]);
+    }
+
+    #[test]
+    fn interrupted_poll_is_not_an_error() {
+        let os_error = libbpf_rs::Error::from_raw_os_error;
+        assert!(ignore_interrupted(Ok(())).is_ok());
+        assert!(ignore_interrupted(Err(os_error(libc::EINTR))).is_ok());
+        assert!(ignore_interrupted(Err(os_error(libc::EBADF))).is_err());
     }
 
     #[test]
