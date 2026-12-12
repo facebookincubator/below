@@ -537,3 +537,12 @@ test_success!(
     },
     mbm_local_bytes_unavailable
 );
+
+#[test]
+fn test_wrap_enodev() {
+    let err = Error::IoError(
+        PathBuf::from("mode"),
+        std::io::Error::from_raw_os_error(libc::ENODEV),
+    );
+    assert!(matches!(wrap::<()>(Err(err)), Ok(None)));
+}
