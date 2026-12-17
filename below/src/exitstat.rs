@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
+use libbpf_rs::ErrorKind;
 use libbpf_rs::MapCore;
 use libbpf_rs::MapFlags;
 use libbpf_rs::RingBufferBuilder;
@@ -81,6 +82,13 @@ fn lost_event_delta(previous: &mut u64, current: u64) -> u64 {
     let delta = current.wrapping_sub(*previous);
     *previous = current;
     delta
+}
+
+fn ignore_interrupted(result: libbpf_rs::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::Interrupted => Ok(()),
+        result => result.context("Error polling ring buffer"),
+    }
 }
 
 pub struct ExitstatDriver {
@@ -211,8 +219,7 @@ impl ExitstatDriver {
         let mut last_lost_check = Instant::now();
 
         loop {
-            ring.poll(Duration::from_millis(100))
-                .context("Error polling ring buffer")?;
+            ignore_interrupted(ring.poll(Duration::from_millis(100)))?;
             if last_lost_check.elapsed() < Duration::from_secs(1) {
                 continue;
             }
@@ -244,6 +251,19 @@ mod tests {
         previous[0] = u64::MAX;
         assert_eq!(lost_event_delta(&mut previous[0], 1), 2);
         assert_eq!(previous, [1, 1]);
+    }
+
+    #[test]
+    fn interrupted_polls_keep_the_driver_running() {
+        assert!(ignore_interrupted(Ok(())).is_ok());
+        assert!(
+            ignore_interrupted(Err(libbpf_rs::Error::from_raw_os_error(libc::EINTR))).is_ok(),
+            "EINTR from epoll_wait should not stop the driver"
+        );
+        assert!(
+            ignore_interrupted(Err(libbpf_rs::Error::from_raw_os_error(libc::EBADF))).is_err(),
+            "Other poll errors should still stop the driver"
+        );
     }
 
     #[test]
