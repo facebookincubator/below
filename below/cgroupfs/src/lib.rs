@@ -916,7 +916,7 @@ macro_rules! name_key_equal_value_format {
                     // as an example, io.stat looks like:
                     // 7:0
                     // 253:0 rbytes=531745786880 wbytes=1623798909952 ...
-                    let mut items = line.split_terminator(' ').peekable();
+                    let mut items = line.split_ascii_whitespace().peekable();
                     let Some(first_item) = items.next() else {
                       continue
                     };
@@ -936,8 +936,9 @@ macro_rules! name_key_equal_value_format {
                             [ $($field,)* ]
                         )
                     }
+                    // Skip lines with no keys that we know
                     if s == $struct::default() {
-                        return Err(r.invalid_file_format(file_name));
+                      continue
                     }
                     map.insert(first_item.to_string(), s);
                 }
