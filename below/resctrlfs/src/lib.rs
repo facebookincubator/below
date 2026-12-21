@@ -59,10 +59,7 @@ fn wrap<S: Sized>(v: std::result::Result<S, Error>) -> std::result::Result<Optio
         if e.kind() == std::io::ErrorKind::NotFound {
             return Ok(None);
         }
-        if e.kind() == std::io::ErrorKind::Other
-            && let Some(errno) = e.raw_os_error()
-            && errno == /* ENODEV */ 19
-        {
+        if e.raw_os_error() == Some(libc::ENODEV) {
             // If the resctrl group is removed after a control file is opened,
             // ENODEV may returned. Ignore it.
             return Ok(None);
