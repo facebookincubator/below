@@ -472,8 +472,8 @@ impl ProcReader {
                     "compact_fail" => {
                         vmstat.compact_fail = parse_item!(path, items.next(), u64, line)?
                     }
-                    // Summed over zones; kernels before 4.10 print a single "allocstall".
-                    k if k == "allocstall" || k.starts_with("allocstall_") => {
+                    // Summed over zones.
+                    k if k.starts_with("allocstall_") => {
                         if let Some(v) = parse_item!(path, items.next(), u64, line)? {
                             *vmstat.allocstall.get_or_insert(0) += v;
                         }
