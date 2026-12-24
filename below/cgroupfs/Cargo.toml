@@ -20,7 +20,7 @@ nix = { version = "0.32.0", features = ["dir", "event", "hostname", "inotify", "
 openat = "0.1.21"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 
 [dev-dependencies]
 paste = "1.0.14"

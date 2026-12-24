@@ -15,4 +15,4 @@ netlink-packet-route = "0.34.0"
 netlink-sys = "0.9.0"
 nix = { version = "0.32.0", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "pthread", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
-thiserror = "2.0.21"
+thiserror = "2.0.24"
