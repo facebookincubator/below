@@ -14,6 +14,7 @@ anyhow = "1.0.105"
 bitflags = { version = "2.13.2", features = ["serde", "std"], default-features = false }
 bytes = { version = "1.12.2", features = ["serde"] }
 common = { package = "below-common", version = "0.11.0", path = "../common" }
+crc32fast = "1.5"
 humantime = "2.4.0"
 maplit = "1.0"
 memmap2 = "0.9.12"
