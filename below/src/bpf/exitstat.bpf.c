@@ -65,26 +65,6 @@ struct event {
   struct exitstats stats;
 };
 
-struct task_struct___pre516 {
-  unsigned int cpu;
-} __attribute__((preserve_access_index));
-
-struct thread_info___post516 {
-  u32 cpu;
-} __attribute__((preserve_access_index));;
-
-struct task_struct___post516 {
-  struct thread_info___post516 thread_info;
-} __attribute__((preserve_access_index));
-
-struct mm_rss_stat___pre62 {
-	atomic_long_t count[4];
-} __attribute__((preserve_access_index));
-
-struct mm_struct___pre62 {
-	struct mm_rss_stat___pre62 rss_stat;
-} __attribute__((preserve_access_index));
-
 struct mm_struct___post62 {
   struct percpu_counter rss_stat[NR_MM_COUNTERS];
 } __attribute__((preserve_access_index));
@@ -96,16 +76,6 @@ s64 percpu_counter_read_positive(struct percpu_counter *fbc) {
   if (ret >= 0)
     return ret;
   return 0;
-}
-
-u32 task_cpu(void *arg) {
-  if (bpf_core_field_exists(struct task_struct___pre516, cpu)) {
-    struct task_struct___pre516 *task = arg;
-    return BPF_CORE_READ(task, cpu);
-  } else {
-    struct task_struct___post516 *task = arg;
-    return BPF_CORE_READ(task, thread_info.cpu);
-  }
 }
 
 // sched:sched_process_exit is triggered right before process/thread exits. At
@@ -134,7 +104,7 @@ int tracepoint__sched__sched_process_exit(
   data->meta.ppid = task->real_parent->tgid;
   data->meta.pgrp = task->group_leader->tgid;
   data->meta.sid = task->sessionid;
-  data->meta.cpu = task_cpu(task);
+  data->meta.cpu = task->thread_info.cpu;
   bpf_get_current_comm(&data->meta.comm, sizeof(data->meta.comm));
 
   /* read/calculate exitstats */
@@ -149,26 +119,15 @@ int tracepoint__sched__sched_process_exit(
   data->stats.io_write_bytes = task->ioac.write_bytes;
 
   data->stats.etime_us = (now - task->start_time) / 1000;
-  const struct mm_struct* mm = task->mm;
+  const struct mm_struct___post62* mm =
+      (const struct mm_struct___post62*)task->mm;
   if (mm) {
-    u64 file_pages = 0;
-    u64 anon_pages = 0;
-    u64 shmem_pages = 0;
-    if (bpf_core_type_matches(struct mm_struct___pre62)) {
-      const struct mm_struct___pre62 *mms = (const struct mm_struct___pre62 *)mm;
-      file_pages = BPF_CORE_READ(mms, rss_stat.count[MM_FILEPAGES].counter);
-      anon_pages = BPF_CORE_READ(mms, rss_stat.count[MM_ANONPAGES].counter);
-      shmem_pages = BPF_CORE_READ(mms, rss_stat.count[MM_SHMEMPAGES].counter);
-    } else if (bpf_core_type_matches(struct mm_struct___post62)) {
-      const struct mm_struct___post62 *mms = (const struct mm_struct___post62 *)mm;
-      struct percpu_counter file_fbc = BPF_CORE_READ(mms, rss_stat[MM_FILEPAGES]);
-      struct percpu_counter anon_fbc = BPF_CORE_READ(mms, rss_stat[MM_ANONPAGES]);
-      struct percpu_counter shmem_fbc = BPF_CORE_READ(mms, rss_stat[MM_SHMEMPAGES]);
-      file_pages = percpu_counter_read_positive(&file_fbc);
-      anon_pages = percpu_counter_read_positive(&anon_fbc);
-      shmem_pages = percpu_counter_read_positive(&shmem_fbc);
-    }
-    data->stats.active_rss_pages = file_pages + anon_pages + shmem_pages;
+    struct percpu_counter file_fbc = BPF_CORE_READ(mm, rss_stat[MM_FILEPAGES]);
+    struct percpu_counter anon_fbc = BPF_CORE_READ(mm, rss_stat[MM_ANONPAGES]);
+    struct percpu_counter shmem_fbc = BPF_CORE_READ(mm, rss_stat[MM_SHMEMPAGES]);
+    data->stats.active_rss_pages = percpu_counter_read_positive(&file_fbc) +
+        percpu_counter_read_positive(&anon_fbc) +
+        percpu_counter_read_positive(&shmem_fbc);
   } else {
     data->stats.active_rss_pages = 0;
   }
