@@ -26,6 +26,7 @@
 #include <bpf/bpf_tracing.h>
 
 #define TASK_COMM_LEN 16
+#define AUDIT_SID_UNSET ((unsigned int)-1)
 
 struct {
   __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -133,7 +134,10 @@ int tracepoint__sched__sched_process_exit(
   data->meta.tid = pid_tgid & 0xFFFFFFFF;
   data->meta.ppid = task->real_parent->tgid;
   data->meta.pgrp = task->group_leader->tgid;
-  data->meta.sid = task->sessionid;
+  if (bpf_core_field_exists(task->sessionid))
+    data->meta.sid = task->sessionid;
+  else
+    data->meta.sid = AUDIT_SID_UNSET;
   data->meta.cpu = task_cpu(task);
   bpf_get_current_comm(&data->meta.comm, sizeof(data->meta.comm));
 
