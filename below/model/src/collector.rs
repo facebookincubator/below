@@ -406,10 +406,7 @@ fn wrap<S: Sized>(
         if e.kind() == std::io::ErrorKind::NotFound {
             return Ok(None);
         }
-        if e.kind() == std::io::ErrorKind::Other
-            && let Some(errno) = e.raw_os_error()
-            && errno == /* ENODEV */ 19
-        {
+        if e.raw_os_error() == Some(libc::ENODEV) {
             // If the cgroup is removed after a control file is opened,
             // ENODEV is returned. Ignore it.
             return Ok(None);
@@ -583,4 +580,18 @@ macro_rules! get_option_rate {
             .unwrap_or_default()
             .map(|s| s as u64)
     };
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_wrap_enodev() {
+        let err = cgroupfs::Error::IoError(
+            PathBuf::from("memory.stat"),
+            std::io::Error::from_raw_os_error(libc::ENODEV),
+        );
+        assert!(matches!(wrap::<()>(Err(err)), Ok(None)));
+    }
 }
