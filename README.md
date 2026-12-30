@@ -21,7 +21,7 @@ has support for:
 * information regarding hardware resource utilization
 * viewing the cgroup hierarchy
 * cgroup and process information
-* pressure stall information (PSI)
+* pressure stall information (PSI), see [docs/pressure.md](docs/pressure.md)
 * `record` mode to record system data
 * `replay` mode to replay historical system data
 * `live` mode to view live system data

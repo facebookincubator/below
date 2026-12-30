@@ -46,8 +46,8 @@
 /// * Tabs: Defines the topics of stats view. Each stats view by default will show only the general stats:
 ///   a combination of all important stats from each topic. User can use `tab` or `shift-tab` to switch
 ///   between different tabs to see the detailed view of that topic. For example, for cgroup view, the `general` tab
-///   will only show pressure status of cpu_some, memory_full, io_full. But the `pressure` tab will show all
-///   pressure related stats including cpu_some, memory_some, memory_full, io_some, io_full.
+///   will only show pressure status of cpu_full, memory_full, io_full. But the `pressure` tab will show all
+///   pressure related stats including cpu_some, cpu_full, memory_some, memory_full, io_some, io_full.
 ///
 /// * Column names: The column names line also called title line in below_derive. It defines the table column of
 ///   the following selectable view. A user can press `,` or `.` to switch between different columns and press `s`
