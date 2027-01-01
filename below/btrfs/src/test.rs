@@ -360,3 +360,15 @@ fn inode_path_cache_test() {
         "the expired ENOENT should be looked up again"
     );
 }
+
+#[test]
+fn picks_the_first_btrfs_mount_when_root_is_not_btrfs() {
+    let mounts = "\
+/dev/sda1 / ext4 rw 0 0
+/dev/sdb1 /mnt/data btrfs rw 0 0
+";
+    assert_eq!(
+        crate::btrfs_path_from_mounts(mounts).as_deref(),
+        Some(std::path::Path::new("/mnt/data"))
+    );
+}

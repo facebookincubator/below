@@ -63,6 +63,33 @@ impl From<btrfs_api::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub const DEFAULT_ROOT: &str = "/";
+
+/// First mounted btrfs path from `/proc/mounts`, or [`DEFAULT_ROOT`] if none is listed.
+pub fn default_btrfs_path() -> PathBuf {
+    std::fs::read_to_string("/proc/mounts")
+        .ok()
+        .and_then(|mounts| btrfs_path_from_mounts(&mounts))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT))
+}
+
+pub(crate) fn btrfs_path_from_mounts(mounts: &str) -> Option<PathBuf> {
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let _device = parts.next()?;
+        let mount = parts.next()?;
+        let fstype = parts.next()?;
+        if fstype == "btrfs" {
+            return Some(PathBuf::from(
+                mount
+                    .replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\"),
+            ));
+        }
+    }
+    None
+}
 pub const DEFAULT_SAMPLES: u64 = 100;
 pub const DEFAULT_MIN_PCT: f64 = 0.0;
 /// Disabled: take a fixed number of samples.
@@ -491,7 +518,12 @@ pub struct BtrfsReader {
 
 impl BtrfsReader {
     pub fn new(samples: u64, min_pct: f64, logger: slog::Logger) -> BtrfsReader {
-        BtrfsReader::new_with_path(DEFAULT_ROOT.to_string(), samples, min_pct, logger)
+        BtrfsReader::new_with_path(
+            default_btrfs_path().to_string_lossy().into_owned(),
+            samples,
+            min_pct,
+            logger,
+        )
     }
 
     pub fn new_with_path(

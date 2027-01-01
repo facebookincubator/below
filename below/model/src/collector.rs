@@ -92,7 +92,8 @@ impl Collector {
         if collector_options.enable_btrfs_stats {
             let mode = collector_options.btrfs_commit_root;
             if mode != btrfs::CommitRootMode::Never {
-                btrfs_commit_root = btrfs::commit_root_supported(Path::new(btrfs::DEFAULT_ROOT));
+                btrfs_commit_root =
+                    btrfs::commit_root_supported(btrfs::default_btrfs_path().as_path());
             }
             if btrfs_commit_root {
                 info!(
